@@ -68,11 +68,11 @@ function summarizeEfforts(efforts) {
 
 function ensureManagerStyles() {
   const prev = document.getElementById('dsh-ag-mm-style');
-  if (prev && prev.getAttribute('data-ver') === '2') return;
+  if (prev && prev.getAttribute('data-ver') === '3') return;
   if (prev) prev.remove();
   const st = document.createElement('style');
   st.id = 'dsh-ag-mm-style';
-  st.setAttribute('data-ver', '2');
+  st.setAttribute('data-ver', '3');
   st.textContent = `
     .dsh-ag-mm-wrap {
       color: var(--text-primary, #e2e8f0);
@@ -233,16 +233,51 @@ function ensureManagerStyles() {
     }
     .dsh-ag-mm-picker-item {
       display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 7px 10px;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 7px;
+      padding: 9px 11px;
       border-radius: 10px;
       border: 1px solid rgba(148, 163, 184, 0.16);
       background: rgba(30, 41, 59, 0.42);
       cursor: pointer;
       user-select: none;
       transition: border-color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease, transform 0.14s ease;
+    }
+    .dsh-ag-mm-picker-top {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+      width: 100%;
+    }
+    .dsh-ag-mm-picker-titles {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      flex-wrap: wrap;
+      min-width: 0;
+      flex: 1;
+    }
+    .dsh-ag-mm-picker-name {
+      font-weight: 600;
+      font-size: 13px;
+      color: var(--text-primary, #f1f5f9);
+      word-break: break-word;
+    }
+    .dsh-ag-mm-picker-id {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      color: #94a3b8;
+      word-break: break-all;
+    }
+    .dsh-ag-mm-picker-tags {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      padding-left: 25px;
+      font-size: 11px;
     }
     .dsh-ag-mm-picker-item:hover {
       border-color: rgba(96, 165, 250, 0.62);
@@ -858,20 +893,31 @@ export function createModelManagerComponent(React, API_BASE) {
                     setSelectedIds(next);
                   }
                 },
-                  h('div', { style: { display: 'flex', alignItems: 'center', gap: '9px', minWidth: 0 } },
+                  h('div', { className: 'dsh-ag-mm-picker-top' },
                     h('span', { className: 'dsh-ag-mm-checkbox', 'data-checked': checked ? '1' : '0' }, checked ? '✓' : ''),
-                    h('span', { style: { fontWeight: 500, wordBreak: 'break-all' } }, c.id)
+                    h('div', { className: 'dsh-ag-mm-picker-titles' },
+                      h('span', { className: 'dsh-ag-mm-picker-name' }, c.name || c.id),
+                      h('span', { className: 'dsh-ag-mm-picker-id' }, `ID: ${c.id}`)
+                    )
                   ),
-                  h('div', { style: { display: 'flex', gap: '6px', flexShrink: 0, flexWrap: 'wrap', justifyContent: 'flex-end', fontSize: '11px' } },
+                  h('div', { className: 'dsh-ag-mm-picker-tags' },
+                    h('span', { className: 'dsh-ag-mm-badge' }, fmtK(c.contextWindow)),
+                    h('span', { className: 'dsh-ag-mm-badge' }, imgOk ? '🖼️ 文本+图片' : '📝 纯文本'),
+                    h('span', { className: 'dsh-ag-mm-badge' }, summarizeEfforts(c.reasoningEfforts)),
+                    c.metaBadge
+                      ? h('span', {
+                          className: `dsh-ag-mm-badge${c.metaStatus === 'full' ? ' lock' : ''}`,
+                          title: c.metaStatus === 'full'
+                            ? '全部能力字段均直接读取自上游 /models 接口'
+                            : '上游 /models 仅返回模型 ID，已由苍蓝内置模型库自动推断'
+                        }, c.metaStatus === 'full' ? `✓ ${c.metaBadge}` : `✨ ${c.metaBadge}`)
+                      : null,
                     c.metaWarning
                       ? h('span', {
                           className: 'dsh-ag-mm-badge unlock',
                           title: `该模型在上游 /models 响应中未提供完整字段：${c.metaWarning}，缺失项已由内置规则兜底`
                         }, `⚠️ ${c.metaWarning}`)
-                      : null,
-                    h('span', { className: 'dsh-ag-mm-badge' }, fmtK(c.contextWindow)),
-                    h('span', { className: 'dsh-ag-mm-badge' }, imgOk ? '🖼️ 文本+图片' : '📝 纯文本'),
-                    h('span', { className: 'dsh-ag-mm-badge' }, summarizeEfforts(c.reasoningEfforts))
+                      : null
                   )
                 );
               })
