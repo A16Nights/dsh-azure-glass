@@ -21,7 +21,7 @@ window.__ModuleLoader__.load({
     const jsxs = jsxRuntime.jsxs;
 
     const NS = 'dsh-azure-glass';
-    const PLUGIN_VERSION = '0.2.2';
+    const PLUGIN_VERSION = '0.2.3';
     const SECTION_SLOT = 'settings.section';
     const STYLE_ID = 'dsh-azure-glass-style';
     const CACHE_KEY = 'dsh_azure_glass_config_v3';
@@ -213,7 +213,8 @@ window.__ModuleLoader__.load({
       observerHideNativeStats: true,
       observerModalOpacity: 0.86,
       observerModalBlurPx: 22,
-      observerModalBgColor: '#1a1d29'
+      observerModalBgColor: '#1a1d29',
+      modelManagerOverrideEnabled: true
     };
 
     const STUDIO_UI_OFFICIAL_THEMES = [
@@ -11444,7 +11445,7 @@ window.__ModuleLoader__.load({
                       jsxs('div', {
                         children: [
                           jsx('div', { style: { fontSize: '12.5px', fontWeight: 600 }, children: '隐藏官方底部统计按钮' }),
-                          jsx('div', { className: 'dsh-sg-sub', children: '自动隐藏官方原有的「轮次/速度」与「Token/缓存」按钮，避免重复显示' })
+                          jsx('div', { className: 'dsh-sg-sub', children: '自动隐藏官方原有的「轮次/速度」、「Token/缓存」与右下角上下文圆环按钮，避免重复显示' })
                         ]
                       }),
                       renderSwitchBtn({
@@ -11454,6 +11455,22 @@ window.__ModuleLoader__.load({
                       })
                     ]
                   }) : null,
+                  jsxs('div', {
+                    className: 'dsh-sg-row',
+                    children: [
+                      jsxs('div', {
+                        children: [
+                          jsx('div', { style: { fontSize: '12.5px', fontWeight: 600 }, children: '覆盖官方「模型」设置页（智能识别与锁定）' }),
+                          jsx('div', { className: 'dsh-sg-sub', children: '接管官方模型 API 配置页：读取上游模型后自动精准识别图片支持、上下文与专属思考档位并默认锁定，支持一键解锁手动修改或切回官方原版' })
+                        ]
+                      }),
+                      renderSwitchBtn({
+                        enabled: cfg.modelManagerOverrideEnabled !== false,
+                        label: '覆盖官方模型设置页',
+                        onClick: () => updateConfig({ modelManagerOverrideEnabled: cfg.modelManagerOverrideEnabled === false }, true)
+                      })
+                    ]
+                  }),
                   cfg.observerEnabled !== false ? jsxs('div', {
                     className: 'dsh-sg-row',
                     children: [
@@ -12674,6 +12691,170 @@ window.__ModuleLoader__.load({
           }, PluginDetailUpdateSection)
         );
       } catch {}
+
+      try {
+        let cachedModelMgrComp = null;
+        let modelMgrLoadPromise = null;
+        const loadModelMgrComp = () => {
+          if (cachedModelMgrComp) return Promise.resolve(cachedModelMgrComp);
+          if (!modelMgrLoadPromise) {
+            modelMgrLoadPromise = import(`${API_BASE}/model-manager-ui.js?v=${Date.now()}`)
+              .then((mod) => {
+                if (mod && typeof mod.createModelManagerComponent === 'function') {
+                  cachedModelMgrComp = mod.createModelManagerComponent(React, API_BASE);
+                }
+                return cachedModelMgrComp;
+              })
+              .catch((err) => {
+                modelMgrLoadPromise = null;
+                throw err;
+              });
+          }
+          return modelMgrLoadPromise;
+        };
+
+        function AzureModelManagerOverride() {
+          const [cfgSnap, setCfgSnap] = React.useState(() => config);
+          const [tempNative, setTempNative] = React.useState(false);
+          const [Comp, setComp] = React.useState(() => cachedModelMgrComp);
+          const [loadErr, setLoadErr] = React.useState('');
+          const hostRef = React.useRef(null);
+
+          React.useEffect(() => {
+            const onCfg = () => setCfgSnap({ ...config });
+            listeners.add(onCfg);
+            return () => listeners.delete(onCfg);
+          }, []);
+
+          const overrideActive = (cfgSnap?.modelManagerOverrideEnabled !== false) && !tempNative;
+
+          React.useEffect(() => {
+            if (!overrideActive || Comp) return;
+            let alive = true;
+            loadModelMgrComp()
+              .then((c) => {
+                if (alive && c) setComp(() => c);
+              })
+              .catch((e) => {
+                if (alive) setLoadErr(e?.message || String(e));
+              });
+            return () => { alive = false; };
+          }, [overrideActive, Comp]);
+
+          // Hide native sibling blocks in settings.models section while override is active
+          React.useEffect(() => {
+            const el = hostRef.current;
+            if (!el) return;
+            // Walk up to the models section container that holds multiple sibling children
+            let anchor = el;
+            let parent = el.parentElement;
+            for (let depth = 0; depth < 3 && parent && parent.children.length <= 1; depth++) {
+              anchor = parent;
+              parent = parent.parentElement;
+            }
+            if (!parent) return;
+
+            const restore = () => {
+              for (const child of Array.from(parent.children)) {
+                if (child.getAttribute && child.getAttribute('data-dsh-ag-mm-hidden') === '1') {
+                  child.style.display = child.getAttribute('data-dsh-ag-mm-prev-display') || '';
+                  child.removeAttribute('data-dsh-ag-mm-hidden');
+                  child.removeAttribute('data-dsh-ag-mm-prev-display');
+                }
+              }
+            };
+
+            if (!overrideActive) {
+              restore();
+              return restore;
+            }
+
+            const hideSiblings = () => {
+              for (const child of Array.from(parent.children)) {
+                if (child === anchor || child.contains(el)) continue;
+                if (child.getAttribute('data-dsh-ag-mm-hidden') !== '1') {
+                  child.setAttribute('data-dsh-ag-mm-prev-display', child.style.display || '');
+                  child.setAttribute('data-dsh-ag-mm-hidden', '1');
+                }
+                child.style.display = 'none';
+              }
+            };
+
+            hideSiblings();
+            const mo = new MutationObserver(hideSiblings);
+            mo.observe(parent, { childList: true });
+            return () => {
+              mo.disconnect();
+              restore();
+            };
+          }, [overrideActive]);
+
+          if (cfgSnap?.modelManagerOverrideEnabled === false) return null;
+
+          if (tempNative) {
+            return jsx('div', {
+              ref: hostRef,
+              style: {
+                marginTop: '14px',
+                padding: '10px 14px',
+                borderRadius: '10px',
+                background: 'rgba(59, 130, 246, 0.14)',
+                border: '1px solid rgba(96, 165, 250, 0.35)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '10px',
+                fontSize: '12.5px',
+                color: '#dbeafe'
+              },
+              children: [
+                jsx('span', { key: 't', children: '当前为 DSH 官方原版「模型」设置页' }),
+                jsx('button', {
+                  key: 'b',
+                  type: 'button',
+                  onClick: () => setTempNative(false),
+                  style: {
+                    padding: '5px 12px',
+                    borderRadius: '8px',
+                    border: '1px solid rgba(147, 197, 253, 0.5)',
+                    background: 'linear-gradient(135deg, rgba(59,130,246,0.85), rgba(124,58,237,0.85))',
+                    color: '#fff',
+                    fontSize: '12px',
+                    cursor: 'pointer'
+                  },
+                  children: '✨ 切回苍蓝智能模型管理器'
+                })
+              ]
+            });
+          }
+
+          return jsx('div', {
+            ref: hostRef,
+            children: loadErr
+              ? jsx('div', {
+                  style: { padding: '12px', color: '#fca5a5', fontSize: '12.5px' },
+                  children: `苍蓝智能模型管理器加载失败：${loadErr}`
+                })
+              : Comp
+                ? jsx(Comp, { onSwitchToNative: () => setTempNative(true) })
+                : jsx('div', {
+                    style: { padding: '16px', color: '#94a3b8', fontSize: '12.5px' },
+                    children: '正在加载苍蓝智能模型管理器...'
+                  })
+          });
+        }
+
+        ctx.slots.inject('settings.models.footer', () =>
+          ctx.slots.register({
+            name: 'settings.models.footer',
+            id: 'dsh-azure-glass-model-manager',
+            order: -100,
+            inject: () => ({})
+          }, AzureModelManagerOverride)
+        );
+      } catch (err) {
+        console.warn('[dsh-azure-glass] model manager slot registration failed:', err);
+      }
 
       startDomObserver();
       void loadFromHost();

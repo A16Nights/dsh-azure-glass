@@ -26,6 +26,7 @@ import {
 } from './skins-service.js';
 import { createAddonsManager, serveAddonClientBundle } from './addons-service.js';
 import { registerObserver } from './observer.js';
+import { registerModelManager } from './model-manager.js';
 import {
   listInstalledPlugins,
   checkAllPluginUpdates,
@@ -45,7 +46,7 @@ function readPluginVersion() {
     const parsed = JSON.parse(raw);
     if (typeof parsed?.version === 'string' && parsed.version.trim()) return parsed.version.trim();
   } catch {}
-  return '0.2.2';
+  return '0.2.3';
 }
 const GITHUB_REPO = 'A16Nights/dsh-azure-glass';
 const GITHUB_RELEASES_URL = `https://github.com/${GITHUB_REPO}/releases`;
@@ -231,7 +232,10 @@ const DEFAULT_CONFIG = Object.freeze({
   observerModalBgColor: '#1a1d29',
 
   // 13. 第三方插件生态兼容桥接（如 billion-context × MultiGameAssistant）
-  biliCompatBridgeEnabled: true
+  biliCompatBridgeEnabled: true,
+
+  // 14. 智能模型与 API 管理覆盖（覆盖官方「设置 → 模型」，自动识别图片支持与各模型思考档位并默认锁定）
+  modelManagerOverrideEnabled: true
 });
 
 function resolveStoreDir() {
@@ -430,7 +434,8 @@ function normalizeConfig(raw) {
     observerModalOpacity: clamp(src.observerModalOpacity, 0.15, 0.98, DEFAULT_CONFIG.observerModalOpacity),
     observerModalBlurPx: Math.round(clamp(src.observerModalBlurPx, 0, 40, DEFAULT_CONFIG.observerModalBlurPx)),
     observerModalBgColor: cleanColor(src.observerModalBgColor) || DEFAULT_CONFIG.observerModalBgColor,
-    biliCompatBridgeEnabled: src.biliCompatBridgeEnabled !== undefined ? Boolean(src.biliCompatBridgeEnabled) : DEFAULT_CONFIG.biliCompatBridgeEnabled
+    biliCompatBridgeEnabled: src.biliCompatBridgeEnabled !== undefined ? Boolean(src.biliCompatBridgeEnabled) : DEFAULT_CONFIG.biliCompatBridgeEnabled,
+    modelManagerOverrideEnabled: src.modelManagerOverrideEnabled !== undefined ? Boolean(src.modelManagerOverrideEnabled) : DEFAULT_CONFIG.modelManagerOverrideEnabled
   };
 }
 
@@ -1611,6 +1616,9 @@ export function apply(ctx) {
 
   // 注册苍蓝上下文观察窗与多供应商实时余额 API（走同源 + connection.admit 围栏）
   registerObserver(ctx, { withRequestGuard, setCors, sendJson });
+
+  // 注册苍蓝智能模型与 API 管理器（覆盖官方「设置 → 模型」，自动探测与锁定识别信息）
+  registerModelManager(ctx, { registerRoute, withRequestGuard, setCors, readJsonBody, sendJson });
 
   // 安全注入 /side-chat 命令（整合自已归档的 dsh-side-session）
   if (typeof ctx.inject === 'function') {
