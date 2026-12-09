@@ -24,6 +24,7 @@ import {
   importSkinZip,
   serveSkinAsset
 } from './skins-service.js';
+import { registerLazyTools } from './modules/lazy-tools/index.js';
 import { createAddonsManager, serveAddonClientBundle } from './addons-service.js';
 import { registerObserver } from './observer.js';
 import { registerModelManager } from './model-manager.js';
@@ -46,7 +47,7 @@ function readPluginVersion() {
     const parsed = JSON.parse(raw);
     if (typeof parsed?.version === 'string' && parsed.version.trim()) return parsed.version.trim();
   } catch {}
-  return '0.2.4';
+  return '0.2.5';
 }
 const GITHUB_REPO = 'A16Nights/dsh-azure-glass';
 const GITHUB_RELEASES_URL = `https://github.com/${GITHUB_REPO}/releases`;
@@ -1619,6 +1620,28 @@ export function apply(ctx) {
 
   // 注册苍蓝智能模型与 API 管理器（覆盖官方「设置 → 模型」，自动探测与锁定识别信息）
   registerModelManager(ctx, { registerRoute, withRequestGuard, setCors, readJsonBody, sendJson });
+
+  // 注册工具懒加载后端（Lazy Tools：瘦身上下文、保护前缀缓存；失败不影响主插件）
+  try {
+    const lazyController = registerLazyTools(ctx, {
+      storeDir: STORE_DIR,
+      registerRoute,
+      withRequestGuard,
+      setCors,
+      readJsonBody,
+      sendJson,
+      logger: ctx.logger
+    });
+    if (lazyController && typeof lazyController.dispose === 'function') {
+      if (typeof ctx.effect === 'function') {
+        ctx.effect(() => () => lazyController.dispose(), 'dsh-azure-glass: lazy-tools');
+      } else if (typeof ctx.on === 'function') {
+        ctx.on('dispose', () => lazyController.dispose());
+      }
+    }
+  } catch (err) {
+    ctx.logger?.warn?.(`[dsh-azure-glass] lazy-tools registration skipped: ${err?.message || err}`);
+  }
 
   // 安全注入 /side-chat 命令（整合自已归档的 dsh-side-session）
   if (typeof ctx.inject === 'function') {

@@ -640,25 +640,80 @@ export function createModelManagerComponent(React, API_BASE) {
       }
     };
 
-    const handleReInferModel = async (idx) => {
+    const [reInferBusyKey, setReInferBusyKey] = React.useState('');
+
+    const applyUpstreamOnlyToRow = (prev, inf) => {
+      const next = { ...prev };
+      if (inf.name) next.name = inf.name;
+      if (Number.isFinite(Number(inf.contextWindow)) && Number(inf.contextWindow) >= 1024) {
+        next.contextWindow = Number(inf.contextWindow);
+      }
+      if (Number.isFinite(Number(inf.maxTokens)) && Number(inf.maxTokens) >= 256) {
+        next.maxTokens = Number(inf.maxTokens);
+      }
+      if (Array.isArray(inf.input)) {
+        next.supportsImage = inf.input.includes('image');
+      }
+      if (inf.reasoningEfforts !== undefined) {
+        const hasEfforts = Boolean(inf.reasoningEfforts && inf.reasoningEfforts !== false && Object.keys(inf.reasoningEfforts).length > 0);
+        next.reasoningEnabled = hasEfforts;
+        next.effortRows = effortEntriesFromModel({ reasoningEfforts: inf.reasoningEfforts });
+      }
+      next.autoDetected = true;
+      next.locked = true;
+      next.metaWarning = inf.metaWarning || '';
+      next.detectedReason = inf.detectedReason || '仅上游实读';
+      return next;
+    };
+
+    const handleReInferModel = async (idx, source = 'catalog') => {
       if (!editing) return;
       const target = editing.models[idx];
       if (!target) return;
+      const busyKey = `${idx}:${source}`;
+      setReInferBusyKey(busyKey);
+      setError('');
       try {
+        const payload = {
+          modelId: target.id,
+          api: editing.api,
+          source
+        };
+        if (source === 'upstream') {
+          payload.baseURL = editing.baseURL;
+          payload.apiKey = editing.apiKey;
+          payload.apiKeyEnv = editing.apiKeyEnv;
+        }
         const res = await fetch(`${API_BASE}/models/infer`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ modelId: target.id, api: editing.api })
+          body: JSON.stringify(payload)
         });
         const json = await res.json();
+        if (!res.ok || !json?.ok) {
+          throw new Error(json?.error || `读取失败 (${res.status})`);
+        }
         const inf = json?.models?.[0];
         if (inf) {
-          const nextModels = editing.models.map((m, i) => (i === idx ? applyInferredToRow(inf) : m));
+          const nextRow = source === 'upstream'
+            ? applyUpstreamOnlyToRow(target, inf)
+            : applyInferredToRow(inf);
+          const nextModels = editing.models.map((m, i) => (i === idx ? nextRow : m));
           setEditing({ ...editing, models: nextModels });
-          flashToast(`已重新自动识别并锁定 ${target.id}`);
+          if (source === 'upstream') {
+            const fields = Array.isArray(inf.upstreamFields) && inf.upstreamFields.length > 0
+              ? inf.upstreamFields.join('/')
+              : '未返回扩展字段，保留原值';
+            flashToast(`已仅从上游实读 ${target.id}（${fields}）`);
+          } else {
+            const matched = inf.matchedModel || inf.detectedReason || '默认规则';
+            flashToast(`已按模型库匹配 ${target.id} → 匹配模型：${matched}`);
+          }
         }
       } catch (err) {
         setError(err?.message || String(err));
+      } finally {
+        setReInferBusyKey('');
       }
     };
 
@@ -955,8 +1010,17 @@ export function createModelManagerComponent(React, API_BASE) {
                     h('button', {
                       type: 'button',
                       className: 'dsh-sg-btn',
-                      onClick: () => handleReInferModel(idx)
-                    }, '✨ 重新自动识别'),
+                      disabled: Boolean(reInferBusyKey) || !editing.baseURL.trim(),
+                      title: '只从当前上游 /models 接口读取真实元数据（不套用内置模型库默认值，适合本地部署自定义上下文的模型）',
+                      onClick: () => handleReInferModel(idx, 'upstream')
+                    }, reInferBusyKey === `${idx}:upstream` ? '⏳ 读取上游...' : '📡 仅读上游'),
+                    h('button', {
+                      type: 'button',
+                      className: 'dsh-sg-btn',
+                      disabled: Boolean(reInferBusyKey),
+                      title: '按内置模型库规则匹配能力参数，并在上方徽章标出实际命中的模型名',
+                      onClick: () => handleReInferModel(idx, 'catalog')
+                    }, reInferBusyKey === `${idx}:catalog` ? '⏳ 匹配中...' : '📚 匹配模型库'),
                     h('button', {
                       type: 'button',
                       className: 'dsh-sg-btn dsh-sg-btn-danger',

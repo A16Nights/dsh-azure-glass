@@ -2216,11 +2216,63 @@ window.__ModuleLoader__.load({
 
       let pinned = false;
       let closeTimer = 0;
+      let lastPointerX = -9999;
+      let lastPointerY = -9999;
+      const FLOATING_MENU_SELECTOR = '[role="menu"], [role="listbox"], [role="dialog"], [data-radix-popper-content-wrapper], [data-floating-ui-portal], [data-dsh-popover], [class*="popover"], [class*="Popover"], [class*="dropdown"], [class*="Dropdown"], [class*="menuContent"], [class*="MenuContent"]';
+      const isVisibleFloatingEl = (el) => {
+        if (!(el instanceof HTMLElement) || !el.isConnected) return false;
+        if (el.closest(`[${ISLAND_SURFACE_ATTR}]`)) return false;
+        const r = el.getBoundingClientRect();
+        if (r.width < 12 || r.height < 12) return false;
+        const cs = window.getComputedStyle(el);
+        return cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity) !== 0;
+      };
+      const isInsideFloatingMenu = (target) => {
+        if (!(target instanceof Element)) return false;
+        const hit = target.closest(FLOATING_MENU_SELECTOR);
+        return Boolean(hit && isVisibleFloatingEl(hit));
+      };
+      const hasExpandedIslandChild = () => items.some((it) => {
+        if (!it.node.hasAttribute(ISLAND_ITEM_ATTR)) return false;
+        if (it.node.getAttribute('aria-expanded') === 'true' || it.node.getAttribute('data-state') === 'open') return true;
+        return Boolean(it.node.querySelector('[aria-expanded="true"], [data-state="open"], [aria-pressed="true"][aria-haspopup]'));
+      });
+      const pointerInBridgeGap = () => {
+        if (lastPointerX < 0 || lastPointerY < 0 || row.dataset.dshIslandOpen !== 'true') return false;
+        const tRect = trigger.getBoundingClientRect();
+        const pRect = panel.getBoundingClientRect();
+        if (pRect.width < 10 || pRect.height < 10) return false;
+        const left = Math.min(tRect.left, pRect.left) - 10;
+        const right = Math.max(tRect.right, pRect.right) + 10;
+        const top = Math.min(tRect.top, pRect.top) - 10;
+        const bottom = Math.max(tRect.bottom, pRect.bottom) + 10;
+        return lastPointerX >= left && lastPointerX <= right && lastPointerY >= top && lastPointerY <= bottom;
+      };
+      const pointerInsideFloatingMenu = () => {
+        const menus = document.querySelectorAll(FLOATING_MENU_SELECTOR);
+        for (const m of menus) {
+          if (!isVisibleFloatingEl(m)) continue;
+          if (m.matches(':hover') || m.matches(':focus-within')) return true;
+        }
+        return false;
+      };
       const pointerInside = () => panel.matches(':hover')
         || trigger.matches(':hover')
-        || items.some((it) => it.node.hasAttribute(ISLAND_ITEM_ATTR) && it.node.matches(':hover'));
+        || items.some((it) => it.node.hasAttribute(ISLAND_ITEM_ATTR) && it.node.matches(':hover'))
+        || pointerInBridgeGap()
+        || hasExpandedIslandChild()
+        || pointerInsideFloatingMenu();
+      const onTrackPointerMove = (ev) => {
+        lastPointerX = ev.clientX;
+        lastPointerY = ev.clientY;
+        if (row.dataset.dshIslandOpen === 'true' && closeTimer && pointerInside()) {
+          window.clearTimeout(closeTimer);
+          closeTimer = 0;
+        }
+      };
       const setOpen = (open) => {
         window.clearTimeout(closeTimer);
+        closeTimer = 0;
         row.dataset.dshIslandOpen = open ? 'true' : 'false';
         trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
       };
@@ -2231,16 +2283,18 @@ window.__ModuleLoader__.load({
       const schedulePointerClose = () => {
         window.clearTimeout(closeTimer);
         closeTimer = window.setTimeout(() => {
-          if (pointerInside()) return;
-          pinned = false;
+          closeTimer = 0;
+          if (pinned || pointerInside()) return;
           setOpen(false);
-        }, 140);
+        }, 320);
       };
       const scheduleFocusClose = () => {
         window.clearTimeout(closeTimer);
         closeTimer = window.setTimeout(() => {
-          if (!row.matches(':focus-within') && !pointerInside()) setOpen(false);
-        }, 0);
+          closeTimer = 0;
+          if (pinned || row.matches(':focus-within') || pointerInside()) return;
+          setOpen(false);
+        }, 180);
       };
       const toggle = (ev) => {
         ev.preventDefault();
@@ -2256,7 +2310,8 @@ window.__ModuleLoader__.load({
         trigger.focus();
       };
       const onDocPointerDown = (ev) => {
-        if (!pinned || row.contains(ev.target)) return;
+        if (row.dataset.dshIslandOpen !== 'true') return;
+        if (row.contains(ev.target) || isInsideFloatingMenu(ev.target)) return;
         pinned = false;
         setOpen(false);
       };
@@ -2326,6 +2381,7 @@ window.__ModuleLoader__.load({
       row.addEventListener('focusout', scheduleFocusClose);
       row.addEventListener('keydown', onKeyDown);
       document.addEventListener('pointerdown', onDocPointerDown, true);
+      document.addEventListener('pointermove', onTrackPointerMove, { passive: true });
       window.addEventListener('resize', layout);
       const resizeObserver = new ResizeObserver(layout);
       resizeObserver.observe(card);
@@ -2363,6 +2419,7 @@ window.__ModuleLoader__.load({
           row.removeEventListener('focusout', scheduleFocusClose);
           row.removeEventListener('keydown', onKeyDown);
           document.removeEventListener('pointerdown', onDocPointerDown, true);
+          document.removeEventListener('pointermove', onTrackPointerMove);
           delete card.dataset.dshIslandReady;
           row.removeAttribute('data-dsh-island-row');
           row.removeAttribute('data-dsh-island-open');
@@ -3576,6 +3633,71 @@ window.__ModuleLoader__.load({
           border: 1px solid ${stUi.badgeBorder};
           white-space: nowrap;
         }
+        .dsh-lt-card {
+          padding: 12px 14px; border-radius: 14px;
+          border: 1px solid ${stUi.borderCard};
+          background: ${stUi.cardBg};
+          backdrop-filter: blur(14px) saturate(1.25);
+          -webkit-backdrop-filter: blur(14px) saturate(1.25);
+          transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+        }
+        .dsh-lt-card:hover {
+          transform: translateY(-1.5px);
+          border-color: ${stUi.badgeBorder};
+          box-shadow: 0 8px 22px ${stUi.glowShadow};
+        }
+        .dsh-lt-card h4 { margin: 0 0 9px 0; font-size: 12.5px; font-weight: 700; color: ${stUi.headingText}; padding-bottom: 6px; border-bottom: 1px solid ${stUi.borderSubtle}; }
+        .dsh-lt-row {
+          display: flex; align-items: center; justify-content: space-between; gap: 12px;
+          padding: 7px 8px; margin: 0 -8px; border-radius: 9px;
+          border-top: 1px solid ${isLight ? 'rgba(15, 23, 42, 0.05)' : 'rgba(255, 255, 255, 0.05)'};
+          transition: background 0.14s ease, transform 0.14s ease, box-shadow 0.14s ease;
+        }
+        .dsh-lt-row:hover { background: ${stUi.hoverRowBg}; transform: translateY(-0.5px); box-shadow: inset 0 0 0 1px ${stUi.badgeBorder}; }
+        .dsh-lt-row:first-child { border-top: none; }
+        .dsh-lt-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+        .dsh-lt-stat {
+          display: flex; flex-direction: column; gap: 2px; align-items: center; text-align: center;
+          padding: 8px 6px; border-radius: 10px;
+          border: 1px solid ${stUi.borderSoft}; background: ${isLight ? hexRgba(stUi.p, 0.06) : 'rgba(255, 255, 255, 0.04)'};
+          transition: border-color 0.14s ease, transform 0.14s ease, box-shadow 0.14s ease;
+        }
+        .dsh-lt-stat:hover { border-color: ${stUi.p}; transform: translateY(-1px); box-shadow: 0 4px 12px ${stUi.glowShadow}; }
+        .dsh-lt-stat b { font-size: 18px; font-weight: 700; color: ${stUi.titleText}; line-height: 1.2; }
+        .dsh-lt-stat span { font-size: 11px; color: ${isLight ? '#64748b' : '#94a3b8'}; }
+        .dsh-lt-token { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px; margin-top: 10px; font-size: 12.5px; font-weight: 600; color: ${stUi.titleText}; }
+        .dsh-lt-token s { color: ${isLight ? '#64748b' : '#94a3b8'}; font-weight: 500; }
+        .dsh-lt-save {
+          padding: 3px 11px; border-radius: 999px; font-size: 12px; font-weight: 800; color: #ffffff;
+          background: ${stUi.grad}; border: 1px solid transparent;
+          box-shadow: 0 4px 12px ${stUi.glowShadow};
+        }
+        .dsh-lt-seg { display: inline-flex; gap: 3px; padding: 3px; border-radius: 10px; background: ${stUi.tabsBg}; border: 1px solid ${stUi.borderSoft}; }
+        .dsh-lt-seg .dsh-sg-btn { border-color: transparent; background: transparent; }
+        .dsh-lt-seg .dsh-sg-btn:hover { background: ${stUi.hoverBg}; }
+        .dsh-lt-bar { height: 6px; border-radius: 999px; overflow: hidden; background: ${isLight ? 'rgba(15, 23, 42, 0.08)' : 'rgba(255, 255, 255, 0.08)'}; margin-top: 4px; }
+        .dsh-lt-bar i { display: block; height: 100%; border-radius: 999px; background: ${stUi.grad}; transition: width 0.3s ease; }
+        .dsh-lt-hint { font-size: 11px; color: ${isLight ? '#64748b' : '#94a3b8'}; line-height: 1.5; }
+        .dsh-lt-textarea {
+          width: 100%; min-height: 64px; resize: vertical; box-sizing: border-box;
+          padding: 7px 9px; border-radius: 8px; font-size: 12px; line-height: 1.5; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+          color: ${stUi.btnText}; background: ${isLight ? 'rgba(255,255,255,0.55)' : 'rgba(0, 0, 0, 0.22)'};
+          border: 1px solid ${stUi.borderSoft}; outline: none;
+          transition: border-color 0.14s ease, box-shadow 0.14s ease;
+        }
+        .dsh-lt-textarea:hover { border-color: ${stUi.hoverBorder}; }
+        .dsh-lt-textarea:focus { border-color: ${stUi.p}; box-shadow: 0 0 0 3px ${stUi.glowShadow}; }
+        .dsh-lt-details { margin-top: 12px; }
+        .dsh-lt-details summary {
+          cursor: pointer; user-select: none; font-size: 12px; font-weight: 700; color: ${stUi.headingText};
+          padding: 7px 10px; border-radius: 9px; list-style: none;
+          border: 1px dashed ${stUi.borderSoft};
+          transition: border-color 0.14s ease, background 0.14s ease, transform 0.14s ease;
+        }
+        .dsh-lt-details summary::-webkit-details-marker { display: none; }
+        .dsh-lt-details summary::before { content: '▸ '; color: ${stUi.p}; }
+        .dsh-lt-details[open] summary::before { content: '▾ '; }
+        .dsh-lt-details summary:hover { border-color: ${stUi.p}; background: ${stUi.hoverBg}; transform: translateY(-0.5px); }
         .dsh-sg-head-actions {
           margin-left: auto;
           display: inline-flex; align-items: center; gap: 6px;
@@ -4436,18 +4558,41 @@ window.__ModuleLoader__.load({
       return Boolean(el.closest('[data-sidebar-right-panel], [class*="_sidebarCol"], aside, [role="dialog"], #dsh-sg-studio-root'));
     }
 
+    function isElementActuallyVisible(el) {
+      if (!el || !el.isConnected) return false;
+      const r = el.getBoundingClientRect();
+      if (r.width < 80 || r.height < 80) return false;
+      if (r.bottom <= 0 || r.top >= window.innerHeight || r.right <= 0 || r.left >= window.innerWidth) {
+        return false;
+      }
+      const cs = window.getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+      return true;
+    }
+
+    function isRealConversationContainer(el) {
+      if (!el || !el.isConnected) return false;
+      if (el.matches?.('[data-conversation-scroll], [data-slot="conversation.session"]')) return true;
+      if (el.closest?.('[data-conversation-scroll], [data-slot="conversation.session"]')) return true;
+      if (el.querySelector?.('[data-chat-flow-key], [data-message-bubble], [data-chat-flow-kind], [data-text-interaction-source]')) {
+        return true;
+      }
+      return false;
+    }
+
     function findScrollContainer() {
       const directCands = [
         ...document.querySelectorAll('[data-conversation-scroll], [class*="scrollBody"], [data-slot="conversation.session"]')
-      ].filter((el) => !isInsideNonMainPane(el));
+      ].filter((el) => !isInsideNonMainPane(el) && isElementActuallyVisible(el) && isRealConversationContainer(el));
       if (directCands.length > 0) return directCands[0];
 
-      // 启发式兜底：只在主区域内找面积最大的可滚动主容器，绝不误触右侧栏侧栏会话
+      // 启发式兜底：只在主区域内找面积最大且确属真实会话的可见滚动容器，绝不误触插件页/设置页等非会话视图
       let best = null;
       let bestArea = 0;
       const cands = document.querySelectorAll('[class*="_centerCol"] main, [class*="_centerCol"] section, [class*="_centerCol"] div, main');
       for (const el of cands) {
         if (isInsideNonMainPane(el)) continue;
+        if (!isElementActuallyVisible(el) || !isRealConversationContainer(el)) continue;
         if (el.scrollHeight <= el.clientHeight + 80 || el.clientWidth < 300 || el.clientHeight < 260) continue;
         const cs = window.getComputedStyle(el);
         if (cs.overflowY !== 'auto' && cs.overflowY !== 'scroll' && cs.overflowY !== 'overlay') continue;
@@ -5859,6 +6004,7 @@ window.__ModuleLoader__.load({
 
     function isAnchorRailObscured(scrollEl) {
       if (!scrollEl || !scrollEl.isConnected) return true;
+      if (!isElementActuallyVisible(scrollEl) || !isRealConversationContainer(scrollEl)) return true;
       const sRect = scrollEl.getBoundingClientRect();
       if (sRect.width < 80 || sRect.height < 80) return true;
       if (sRect.bottom <= 0 || sRect.top >= window.innerHeight || sRect.right <= 0 || sRect.left >= window.innerWidth) {
@@ -7400,7 +7546,8 @@ window.__ModuleLoader__.load({
       { id: 'fx', label: '✨ 特效头像' },
       { id: 'addons', label: '🛠️ 效率增强' },
       { id: 'plugins', label: '🔌 插件更新' },
-      { id: 'css', label: '🧩 自定义 CSS' }
+      { id: 'css', label: '🧩 自定义 CSS' },
+      { id: 'lazy-tools', label: '🧰 工具懒加载' }
     ];
 
     // -----------------------------------------------------------------------
@@ -10090,6 +10237,8 @@ window.__ModuleLoader__.load({
             updateConfig
           }) : null,
 
+          activeTab === 'lazy-tools' ? jsx(LazyToolsTab, {}) : null,
+
           activeTab === 'css' ? jsxs('div', {
             className: 'dsh-sg-card',
             children: [
@@ -10153,6 +10302,234 @@ window.__ModuleLoader__.load({
           })
         ]
       });
+    }
+
+    // -----------------------------------------------------------------------
+    // 🧰 工具懒加载（LazyToolsTab）
+    // 后端契约（modules/lazy-tools/index.js）：
+    //   GET  /lazy-tools/state  → { ok, config, stats }
+    //   POST /lazy-tools/config → { ok, config }   （合并式更新，需再拉 state 回填 stats）
+    //   POST /lazy-tools/reset  → { ok, config }
+    // -----------------------------------------------------------------------
+    const LAZY_API = `${API_BASE}/lazy-tools`;
+    const LAZY_GROUP_LABELS = {
+      core: '核心文件', fs: '文件系统', shell: '终端命令', web: '网络浏览', search: '搜索检索',
+      media: '音视频', social: '社媒资讯', knowledge: '知识库', memory: '记忆人格', image: '图像处理',
+      code: '代码执行', system: '系统工具', other: '其他', unknown: '未分类', dsh: 'DSH 原生'
+    };
+    const LAZY_MODES = [
+      { id: 'always', label: '常驻', hint: '始终展开完整 Schema' },
+      { id: 'lazy', label: '懒加载', hint: '按模式代理/激活' },
+      { id: 'disabled', label: '隐藏', hint: '本轮对模型不可见' }
+    ];
+    const LAZY_ENGINE_MODES = [
+      { id: 'proxy', label: '保缓存代理直调', hint: '本地 Strata 推荐 · tools 数组恒定不变，100% 保护前缀缓存' },
+      { id: 'activate', label: '动态激活', hint: '原版模式 · tool_search 命中后下一轮展开完整工具' }
+    ];
+
+    async function lazyFetchState() {
+      const res = await fetch(`${LAZY_API}/state`, { cache: 'no-store' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      return { config: data?.config || {}, stats: data?.stats || null };
+    }
+
+    async function lazyPost(path, body) {
+      const res = await fetch(`${LAZY_API}/${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body || {})
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.json();
+    }
+
+    function LazyToolsTab() {
+      const [snap, setSnap] = React.useState({ config: {}, stats: null });
+      const [loading, setLoading] = React.useState(true);
+      const [error, setError] = React.useState('');
+      const [saving, setSaving] = React.useState(false);
+      const [deferText, setDeferText] = React.useState('');
+      const [noDeferText, setNoDeferText] = React.useState('');
+      const reqSeq = React.useRef(0);
+
+      const load = React.useCallback(async () => {
+        const seq = ++reqSeq.current;
+        try {
+          const next = await lazyFetchState();
+          if (seq !== reqSeq.current) return;
+          setSnap(next);
+          setError('');
+          setDeferText((next.config.defer || []).join('\n'));
+          setNoDeferText((next.config.noDefer || []).join('\n'));
+        } catch (e) {
+          if (seq === reqSeq.current) setError(`无法读取懒加载状态：${e?.message || e}`);
+        } finally {
+          if (seq === reqSeq.current) setLoading(false);
+        }
+      }, []);
+
+      React.useEffect(() => { void load(); }, [load]);
+
+      const cfg = snap.config || {};
+      const stats = snap.stats || { total: 0, always: 0, lazy: 0, disabled: 0, rawTokens: 0, slimTokens: 0, savingPct: 0, groups: [] };
+      const groups = Array.isArray(stats.groups) ? stats.groups : [];
+      const hasStats = Number(stats.total) > 0;
+      const groupModes = cfg.groupModes || {};
+
+      // 乐观更新：0 延迟写 UI，再异步持久化并回填后端权威状态
+      const patchConfig = React.useCallback((patch) => {
+        setSnap((s) => ({ ...s, config: { ...(s.config || {}), ...patch } }));
+        setSaving(true);
+        (async () => {
+          const seq = ++reqSeq.current;
+          try {
+            await lazyPost('config', patch);
+            const next = await lazyFetchState();
+            if (seq === reqSeq.current) { setSnap(next); setError(''); }
+          } catch (e) {
+            if (seq === reqSeq.current) setError(`保存失败：${e?.message || e}`);
+          } finally {
+            if (seq === reqSeq.current) setSaving(false);
+          }
+        })();
+      }, []);
+
+      const resetAll = React.useCallback(() => {
+        setSaving(true);
+        (async () => {
+          const seq = ++reqSeq.current;
+          try {
+            await lazyPost('reset');
+            const next = await lazyFetchState();
+            if (seq !== reqSeq.current) return;
+            setSnap(next);
+            setDeferText((next.config.defer || []).join('\n'));
+            setNoDeferText((next.config.noDefer || []).join('\n'));
+            setError('');
+          } catch (e) {
+            if (seq === reqSeq.current) setError(`恢复默认失败：${e?.message || e}`);
+          } finally {
+            if (seq === reqSeq.current) setSaving(false);
+          }
+        })();
+      }, []);
+
+      const applyRules = React.useCallback(() => {
+        const split = (t) => t.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
+        patchConfig({ defer: split(deferText), noDefer: split(noDeferText) });
+      }, [deferText, noDeferText, patchConfig]);
+
+      const setGroupMode = React.useCallback((group, mode) => {
+        patchConfig({ groupModes: { ...groupModes, [group]: mode } });
+      }, [groupModes, patchConfig]);
+
+      const row = (label, hint, control) => jsxs('div', {
+        className: 'dsh-lt-row',
+        children: [
+          jsxs('div', { style: { minWidth: 0 }, children: [jsx('label', { children: label }), hint ? jsx('div', { className: 'dsh-lt-hint', children: hint }) : null] }),
+          control
+        ]
+      });
+
+      const seg = (items, cur, onPick, aria) => jsx('div', {
+        className: 'dsh-lt-seg', role: 'radiogroup', 'aria-label': aria, title: (items.find((m) => m.id === cur) || {}).hint,
+        children: items.map((m) => jsx('button', {
+          key: m.id, type: 'button', className: 'dsh-sg-btn', disabled: !cfg.enabled,
+          'data-active': cur === m.id ? '1' : '0', title: m.hint,
+          onClick: () => onPick(m.id),
+          children: m.label
+        }))
+      });
+
+      const groupRow = (g) => {
+        const maxTok = Math.max(1, ...groups.map((x) => x.tokens || 0));
+        return jsxs('div', {
+          key: g.group, className: 'dsh-lt-row',
+          children: [
+            jsxs('div', { style: { flex: 1, minWidth: 0 }, children: [
+              jsxs('div', { style: { display: 'flex', gap: '8px', alignItems: 'baseline', flexWrap: 'wrap' }, children: [
+                jsx('label', { children: LAZY_GROUP_LABELS[g.group] || g.group }),
+                jsx('span', { className: 'dsh-lt-hint', children: `${g.total ?? 0} 个工具 · 约 ${(g.tokens || 0).toLocaleString()} Token` })
+              ] }),
+              jsxs('div', { className: 'dsh-lt-bar', title: '该分组占原始 Token 比重', children: [jsx('i', { style: { width: `${Math.round(((g.tokens || 0) / maxTok) * 100)}%` } })] })
+            ] }),
+            seg(LAZY_MODES, groupModes[g.group], (m) => setGroupMode(g.group, m), `${g.group} 分组模式`)
+          ]
+        });
+      };
+
+      const head = (title, extra) => jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' }, children: [
+        jsx('h4', { style: { flex: 1, borderBottom: 'none', padding: 0, margin: 0 }, children: title }),
+        extra || null,
+        saving ? jsx('span', { className: 'dsh-lt-hint', children: '保存中…' }) : null,
+        jsx('button', { type: 'button', className: 'dsh-sg-btn', onClick: () => { setLoading(true); void load(); }, children: '🔄 刷新' })
+      ] });
+
+      if (loading && !snap.stats) {
+        return jsxs('div', { className: 'dsh-lt-card', children: [jsx('h4', { children: '🧰 工具懒加载' }), jsx('div', { className: 'dsh-lt-hint', children: '正在读取懒加载状态…' })] });
+      }
+
+      return jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '12px' }, children: [
+        error ? jsxs('div', { className: 'dsh-lt-card', style: { borderColor: 'rgba(248,113,113,0.5)' }, children: [
+          jsx('div', { className: 'dsh-lt-hint', style: { color: '#f87171' }, children: error }),
+          jsx('button', { type: 'button', className: 'dsh-sg-btn', style: { marginTop: '6px' }, onClick: () => { setLoading(true); void load(); }, children: '重试' })
+        ] }) : null,
+
+        // 1. 顶部实时省流仪表盘
+        jsxs('div', { className: 'dsh-lt-card', children: [
+          head('📊 实时省流仪表盘'),
+          jsx('div', { style: { height: '9px' } }),
+          jsx('div', { className: 'dsh-lt-grid', children: [
+            ['原始工具', stats.total], ['常驻', stats.always], ['懒加载', stats.lazy], ['隐藏', stats.disabled]
+          ].map(([k, v]) => jsxs('div', { className: 'dsh-lt-stat', children: [jsx('b', { children: String(v ?? 0) }), jsx('span', { children: k })] })) }),
+          jsxs('div', { className: 'dsh-lt-token', children: [
+            jsx('s', { children: `原始 Schema ≈ ${(stats.rawTokens || 0).toLocaleString()} Token` }),
+            jsx('span', { children: '→' }),
+            jsx('span', { children: `瘦身后 ≈ ${(stats.slimTokens || 0).toLocaleString()} Token` }),
+            hasStats ? jsx('span', { className: 'dsh-lt-save', children: `立省 ${stats.savingPct ?? 0}%` }) : null
+          ] }),
+          hasStats ? null : jsx('div', { className: 'dsh-lt-hint', style: { marginTop: '8px' }, children: '💡 发送任意一条消息后即可实时统计各分组 Token 占用。' })
+        ] }),
+
+        // 2. 核心开关与双模式切换
+        jsxs('div', { className: 'dsh-lt-card', children: [
+          head('⚙️ 核心开关与模式'),
+          row('启用工具懒加载', '关闭后所有工具恢复完整展开，不做任何瘦身。', jsx('button', {
+            type: 'button', role: 'switch', className: 'dsh-sg-switch', 'aria-label': '启用工具懒加载',
+            'aria-checked': cfg.enabled ? 'true' : 'false',
+            onClick: () => patchConfig({ enabled: !cfg.enabled }),
+            children: jsx('span', { className: 'dsh-sg-switch-thumb' })
+          })),
+          row('懒加载模式', (LAZY_ENGINE_MODES.find((m) => m.id === cfg.mode) || {}).hint || '', seg(LAZY_ENGINE_MODES, cfg.mode, (m) => patchConfig({ mode: m }), '懒加载模式'))
+        ] }),
+
+        // 3. 按分组三态控制
+        jsxs('div', { className: 'dsh-lt-card', children: [
+          head('🗂️ 分组三态控制', jsx('button', { type: 'button', className: 'dsh-sg-btn', title: '恢复默认配置', onClick: resetAll, children: '恢复默认' })),
+          jsx('div', { style: { height: '9px' } }),
+          hasStats && groups.length ? groups.map(groupRow) : jsx('div', { className: 'dsh-lt-hint', children: '暂无分组统计，发送一条消息后刷新即可看到各分组明细。' })
+        ] }),
+
+        // 4. 折叠高级规则
+        jsx('details', { className: 'dsh-lt-details dsh-lt-card', children: [
+          jsx('summary', { children: '🧩 高级规则（Defer 通配符 / NoDefer 白名单）' }),
+          jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '10px' }, children: [
+            jsxs('div', { children: [
+              jsx('label', { style: { fontSize: '12.5px', fontWeight: 600 }, children: 'Defer 通配符列表（匹配的工具进入懒加载）' }),
+              jsx('textarea', { className: 'dsh-lt-textarea', value: deferText, onChange: (e) => setDeferText(e.target.value), spellCheck: false, placeholder: '*\ndsh_*' })
+            ] }),
+            jsxs('div', { children: [
+              jsx('label', { style: { fontSize: '12.5px', fontWeight: 600 }, children: 'NoDefer 常驻白名单（优先于 Defer，始终完整展开）' }),
+              jsx('textarea', { className: 'dsh-lt-textarea', value: noDeferText, onChange: (e) => setNoDeferText(e.target.value), spellCheck: false, placeholder: 'read\nwrite\nbash' })
+            ] }),
+            jsxs('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px' }, children: [
+              jsx('button', { type: 'button', className: 'dsh-sg-btn', onClick: resetAll, children: '恢复默认' }),
+              jsx('button', { type: 'button', className: 'dsh-sg-btn dsh-sg-btn-primary', onClick: applyRules, children: '应用规则' })
+            ] })
+          ] })
+        ] })
+      ] });
     }
 
     function SkinWorkshopTab({ cfg, weCompat, updateConfig, toggleRow }) {

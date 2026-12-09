@@ -613,7 +613,54 @@ export function inferModelCapabilities(modelId, rawMeta = null, protocol = 'open
     metaBadge,
     metaWarning,
     missingFields,
-    detectedReason: matchedFamily + (upFieldCount > 0 ? ' + 上游元数据' : '')
+    matchedModel: matchedFamily,
+    detectedReason: upFieldCount > 0 ? `${matchedFamily} + 上游元数据` : `模型库匹配：${matchedFamily}`
+  };
+}
+
+/**
+ * 仅读取上游 /models 返回的真实元数据，绝不使用内置模型库默认值覆盖。
+ */
+export function inferUpstreamOnlyCapabilities(modelId, rawMeta = null, protocol = 'openai-completions') {
+  const { raw } = normalizeBaseModelId(modelId);
+  const up = extractUpstreamMeta(rawMeta);
+  const hasUpCw = Boolean(up.contextWindow && up.contextWindow >= 1024);
+  const hasUpMt = Boolean(up.maxTokens && up.maxTokens >= 256);
+  const hasUpImg = typeof up.supportsImage === 'boolean';
+  const hasUpReason = Boolean(up.upstreamEfforts) || typeof up.upstreamReasoning === 'boolean';
+
+  const upstreamFields = [];
+  const missingFields = [];
+  if (hasUpCw) upstreamFields.push('上下文'); else missingFields.push('上下文');
+  if (hasUpMt) upstreamFields.push('最大输出');
+  if (hasUpImg) upstreamFields.push('图片支持'); else missingFields.push('图片支持');
+  if (hasUpReason) upstreamFields.push('思考档位'); else missingFields.push('思考档位');
+
+  let reasoningEfforts;
+  if (up.upstreamEfforts) {
+    reasoningEfforts = adaptEffortsForProtocol(up.upstreamEfforts, protocol);
+  } else if (up.upstreamReasoning === true) {
+    reasoningEfforts = adaptEffortsForProtocol({ off: null, low: 'low', medium: 'medium', high: 'high' }, protocol);
+  } else if (up.upstreamReasoning === false) {
+    reasoningEfforts = false;
+  }
+
+  return {
+    id: raw,
+    source: 'upstream',
+    name: up.displayName || undefined,
+    contextWindow: hasUpCw ? up.contextWindow : undefined,
+    maxTokens: hasUpMt ? up.maxTokens : undefined,
+    input: hasUpImg ? (up.supportsImage ? ['text', 'image'] : ['text']) : undefined,
+    reasoningEfforts,
+    autoDetected: true,
+    matchedModel: '',
+    upstreamFields,
+    missingFields,
+    metaWarning: missingFields.length > 0 ? `上游未返回${missingFields.join('/')}（已保留原值）` : '',
+    detectedReason: upstreamFields.length > 0
+      ? `仅上游实读（${upstreamFields.join('/')}）`
+      : '仅上游实读（上游未返回扩展字段）'
   };
 }
 
@@ -674,6 +721,7 @@ async function fetchUpstreamModels({ baseURL, protocol, apiKey }) {
       }
 
       const dedup = new Map();
+      const rawById = new Map();
       for (const item of rawList) {
         let id = '';
         if (typeof item === 'string') id = item.trim();
@@ -684,11 +732,14 @@ async function fetchUpstreamModels({ baseURL, protocol, apiKey }) {
           }
         }
         if (!id || dedup.has(id)) continue;
-        dedup.set(id, inferModelCapabilities(id, typeof item === 'object' ? item : null, protocol));
+        const rawObj = typeof item === 'object' ? item : null;
+        rawById.set(id, rawObj);
+        dedup.set(id, inferModelCapabilities(id, rawObj, protocol));
       }
       return {
         endpoint: rawUrl,
-        models: Array.from(dedup.values())
+        models: Array.from(dedup.values()),
+        rawById
       };
     } catch (err) {
       clearTimeout(timer);
@@ -990,7 +1041,7 @@ export function registerModelManager(ctx, { registerRoute, withRequestGuard, set
           apiKey = await resolveStoredCredentialValue(ctx, String(body.apiKeyEnv).trim());
         }
         const result = await fetchUpstreamModels({ baseURL, protocol, apiKey });
-        sendJson(res, 200, { ok: true, ...result });
+        sendJson(res, 200, { ok: true, endpoint: result.endpoint, models: result.models });
       } catch (err) {
         sendJson(res, 400, { ok: false, error: err?.message || String(err) });
       }
@@ -1007,12 +1058,30 @@ export function registerModelManager(ctx, { registerRoute, withRequestGuard, set
       try {
         const body = await readJsonBody(req, 256 * 1024);
         const protocol = VALID_PROTOCOLS.has(body?.api) ? body.api : 'openai-completions';
+        const source = body?.source === 'upstream' ? 'upstream' : 'catalog';
         const ids = Array.isArray(body?.modelIds) ? body.modelIds : body?.modelId ? [body.modelId] : [];
-        const models = ids
-          .map((id) => String(id || '').trim())
-          .filter(Boolean)
-          .map((id) => inferModelCapabilities(id, null, protocol));
-        sendJson(res, 200, { ok: true, models });
+        const cleanIds = ids.map((id) => String(id || '').trim()).filter(Boolean);
+
+        if (source === 'upstream') {
+          const baseURL = String(body?.baseURL || '').trim();
+          if (!baseURL) throw new Error('请先填写有效的 API 地址 (Base URL) 再读取上游数据');
+          let apiKey = String(body?.apiKey || '').trim();
+          if (!apiKey && body?.apiKeyEnv) {
+            apiKey = await resolveStoredCredentialValue(ctx, String(body.apiKeyEnv).trim());
+          }
+          const upstream = await fetchUpstreamModels({ baseURL, protocol, apiKey });
+          const models = cleanIds.map((id) => {
+            if (!upstream.rawById.has(id)) {
+              throw new Error(`上游模型列表 (${upstream.endpoint}) 中未找到模型 ${id}`);
+            }
+            return inferUpstreamOnlyCapabilities(id, upstream.rawById.get(id), protocol);
+          });
+          sendJson(res, 200, { ok: true, source: 'upstream', endpoint: upstream.endpoint, models });
+          return;
+        }
+
+        const models = cleanIds.map((id) => inferModelCapabilities(id, null, protocol));
+        sendJson(res, 200, { ok: true, source: 'catalog', models });
       } catch (err) {
         sendJson(res, 400, { ok: false, error: err?.message || String(err) });
       }
