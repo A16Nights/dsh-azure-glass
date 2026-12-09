@@ -15,10 +15,14 @@ import {
   normalizeLazyConfig,
   readLazyConfig,
   writeLazyConfig,
+  classifyToolGroup,
   evaluateToolDisposition,
   buildGroupStats
 } from './config.js';
 import { createLazyMetaTools, META_TOOL_NAMES } from './tools.js';
+
+/** 未暴露宿主审批 execute 管线时，高敏分组走 activate 降级以确保经过 DSH 原生审批与参数校验 */
+const SENSITIVE_PROXY_GROUPS = new Set(['desktop', 'terminal', 'github', 'browser', 'remote']);
 
 function isMetaTool(name) {
   return META_TOOL_NAMES.includes(name);
@@ -48,6 +52,8 @@ export function registerLazyTools(ctx, opts = {}) {
   let disposed = false;
   /** 幂等防重入：同一轮 assembled 结果只过滤一次 */
   const filteredAssemblies = new WeakSet();
+  /** 防递归重入：注册元工具或刷新 restrict 掩码期间跳过 tools/change 回环 */
+  const restrictingAgents = new WeakSet();
 
   const diag = {
     injected: false,
@@ -111,9 +117,41 @@ export function registerLazyTools(ctx, opts = {}) {
       executeProxied: async (toolName, args) => {
         if (!agent) throw new Error('no active agent');
         const toolsSvc = globalToolsSvc ?? agent.ctx?.tools ?? agent.tools;
-        // 1. 优先用全局 tools.get(toolName) 拿到真实工具定义并直接 execute（绕过当前 agent 的 restrict 掩码）
+        // 1. 优先走宿主完整工具执行管线（保留审批策略、参数校验与 pre-execute 钩子）
+        const execFn =
+          typeof toolsSvc?.execute === 'function' ? toolsSvc.execute :
+          typeof toolsSvc?.call === 'function' ? toolsSvc.call :
+          typeof toolsSvc?.invoke === 'function' ? toolsSvc.invoke :
+          null;
+        if (execFn) {
+          let inFlight = proxyInFlight.get(agent);
+          if (!inFlight) {
+            inFlight = new Set();
+            proxyInFlight.set(agent, inFlight);
+          }
+          inFlight.add(toolName);
+          try {
+            return await execFn.call(toolsSvc, toolName, args);
+          } finally {
+            inFlight.delete(toolName);
+          }
+        }
+        // 2. 宿主未暴露管线 execute 时：高敏分组强制降级为 activate，确保下一轮走原生审批与校验
+        const group = classifyToolGroup(toolName);
+        if (SENSITIVE_PROXY_GROUPS.has(group)) {
+          getState(agent).activated.add(toolName);
+          applyAgentRestriction(agent);
+          return { __fallbackActivated: true };
+        }
+        // 3. 低敏只读工具走全局 tools.get(toolName).execute（先校验必填参数）
         const toolDef = typeof toolsSvc?.get === 'function' ? toolsSvc.get(toolName) : null;
         if (toolDef && typeof toolDef.execute === 'function') {
+          const reqFields = Array.isArray(toolDef.parameters?.required) ? toolDef.parameters.required : [];
+          for (const key of reqFields) {
+            if (!args || args[key] === undefined) {
+              throw new Error(`Missing required argument "${key}" for tool "${toolName}"`);
+            }
+          }
           let inFlight = proxyInFlight.get(agent);
           if (!inFlight) {
             inFlight = new Set();
@@ -126,29 +164,9 @@ export function registerLazyTools(ctx, opts = {}) {
             inFlight.delete(toolName);
           }
         }
-        // 2. 次选 tools.execute / call / invoke
-        const execFn =
-          typeof toolsSvc?.execute === 'function' ? toolsSvc.execute :
-          typeof toolsSvc?.call === 'function' ? toolsSvc.call :
-          typeof toolsSvc?.invoke === 'function' ? toolsSvc.invoke :
-          null;
-        if (!execFn) {
-          // 宿主 tools 服务未暴露直接 execute 时，自动降级为激活该工具供下轮直调
-          getState(agent).activated.add(toolName);
-          applyAgentRestriction(agent);
-          return { __fallbackActivated: true };
-        }
-        let inFlight = proxyInFlight.get(agent);
-        if (!inFlight) {
-          inFlight = new Set();
-          proxyInFlight.set(agent, inFlight);
-        }
-        inFlight.add(toolName);
-        try {
-          return await execFn.call(toolsSvc, toolName, args);
-        } finally {
-          inFlight.delete(toolName);
-        }
+        getState(agent).activated.add(toolName);
+        applyAgentRestriction(agent);
+        return { __fallbackActivated: true };
       }
     };
   }
@@ -215,91 +233,95 @@ export function registerLazyTools(ctx, opts = {}) {
    * - 仅将当前全局/祖先确实存在的工具名放入 deny（避免 restrict 校验报 unknown tool）。
    */
   function applyAgentRestriction(agent) {
-    if (!agent || disposed) return;
+    if (!agent || disposed || restrictingAgents.has(agent)) return;
     const st = agentStates.get(agent);
     if (!st) return;
-    // 先释放旧掩码，以便读到未受限的真实可见工具集合
-    if (typeof st.removeRestrict === 'function') {
-      try { st.removeRestrict(); } catch {}
-      st.removeRestrict = undefined;
-    }
-    const restrictFn = agent?.ctx?.tools?.restrict;
-    if (typeof restrictFn !== 'function') return;
-    if (!cfg.enabled || !st.metaRegistered) {
-      diag.lastDeniedCount = 0;
-      flushDiag();
-      return;
-    }
-
-    // 读取该 agent 当前可见的全部候选工具（此时已释放旧 restrict）
-    let candidateSchemas = [];
+    restrictingAgents.add(agent);
     try {
-      if (typeof agent.ctx.tools.schemas === 'function') {
-        candidateSchemas = agent.ctx.tools.schemas(agent) || [];
-      } else if (typeof globalToolsSvc?.schemas === 'function') {
-        candidateSchemas = globalToolsSvc.schemas() || [];
+      // 先释放旧掩码，以便读到未受限的真实可见工具集合
+      if (typeof st.removeRestrict === 'function') {
+        try { st.removeRestrict(); } catch {}
+        st.removeRestrict = undefined;
       }
-    } catch {}
-
-    syncCatalog(candidateSchemas);
-    for (const s of candidateSchemas) {
-      if (typeof s?.name === 'string' && !isMetaTool(s.name)) {
-        st.catalog.set(s.name, s);
-      }
-    }
-
-    const deny = [];
-    for (const s of candidateSchemas) {
-      const name = s?.name;
-      if (typeof name !== 'string' || isMetaTool(name) || GUARD_TOOLS.includes(name)) continue;
-      const disposition = evaluateToolDisposition(name, cfg);
-      if (disposition === 'disabled') {
-        deny.push(name);
-      } else if (disposition === 'lazy' && !st.activated.has(name)) {
-        deny.push(name);
-      }
-    }
-
-    if (deny.length === 0) {
-      diag.lastDeniedCount = 0;
-      flushDiag();
-      return;
-    }
-
-    try {
-      const rm = restrictFn.call(agent.ctx.tools, { deny });
-      if (typeof rm === 'function') st.removeRestrict = rm;
-      diag.restrictedAgents = [...agentStates.values()].filter((x) => typeof x.removeRestrict === 'function').length;
-      diag.lastDeniedCount = deny.length;
-      diag.lastError = '';
-      flushDiag();
-    } catch (err) {
-      // 如果某些工具属于 agent 自身局部 scope（不在全局/祖先层）导致 restrict 报错，逐个过滤出全局层工具再重试
-      try {
-        const globalNames = new Set(
-          (typeof globalToolsSvc?.schemas === 'function' ? globalToolsSvc.schemas() : [])
-            .map((x) => x?.name)
-            .filter(Boolean)
-        );
-        const safeDeny = globalNames.size > 0 ? deny.filter((n) => globalNames.has(n)) : [];
-        if (safeDeny.length > 0) {
-          const rm = restrictFn.call(agent.ctx.tools, { deny: safeDeny });
-          if (typeof rm === 'function') st.removeRestrict = rm;
-          diag.restrictedAgents = [...agentStates.values()].filter((x) => typeof x.removeRestrict === 'function').length;
-          diag.lastDeniedCount = safeDeny.length;
-          diag.lastError = '';
-          flushDiag();
-          return;
-        }
-      } catch (retryErr) {
-        diag.lastError = `restrict retry: ${retryErr?.message || String(retryErr)}`;
+      const restrictFn = agent?.ctx?.tools?.restrict;
+      if (typeof restrictFn !== 'function') return;
+      if (!cfg.enabled || !st.metaRegistered) {
+        diag.lastDeniedCount = 0;
         flushDiag();
-        warn(`[dsh-azure-glass] lazy-tools restrict retry failed: ${retryErr?.message || retryErr}`);
         return;
       }
-      diag.lastError = `restrict: ${err?.message || String(err)}`;
-      flushDiag();
-      warn(`[dsh-azure-glass] lazy-tools restrict failed: ${err?.message || err}`);
+
+      // 读取该 agent 当前可见的全部候选工具（此时已释放旧 restrict）
+      let candidateSchemas = [];
+      try {
+        if (typeof agent.ctx.tools.schemas === 'function') {
+          candidateSchemas = agent.ctx.tools.schemas(agent) || [];
+        } else if (typeof globalToolsSvc?.schemas === 'function') {
+          candidateSchemas = globalToolsSvc.schemas() || [];
+        }
+      } catch {}
+
+      syncCatalog(candidateSchemas);
+      for (const s of candidateSchemas) {
+        if (typeof s?.name === 'string' && !isMetaTool(s.name)) {
+          st.catalog.set(s.name, s);
+        }
+      }
+
+      const deny = [];
+      for (const s of candidateSchemas) {
+        const name = s?.name;
+        if (typeof name !== 'string' || isMetaTool(name) || GUARD_TOOLS.includes(name)) continue;
+        const disposition = evaluateToolDisposition(name, cfg);
+        if (disposition === 'disabled') {
+          deny.push(name);
+        } else if (disposition === 'lazy' && !st.activated.has(name)) {
+          deny.push(name);
+        }
+      }
+
+      if (deny.length === 0) {
+        diag.lastDeniedCount = 0;
+        flushDiag();
+        return;
+      }
+
+      try {
+        const rm = restrictFn.call(agent.ctx.tools, { deny });
+        if (typeof rm === 'function') st.removeRestrict = rm;
+        diag.restrictedAgents = [...agentStates.values()].filter((x) => typeof x.removeRestrict === 'function').length;
+        diag.lastDeniedCount = deny.length;
+        diag.lastError = '';
+        flushDiag();
+      } catch (err) {
+        try {
+          const globalNames = new Set(
+            (typeof globalToolsSvc?.schemas === 'function' ? globalToolsSvc.schemas() : [])
+              .map((x) => x?.name)
+              .filter(Boolean)
+          );
+          const safeDeny = globalNames.size > 0 ? deny.filter((n) => globalNames.has(n)) : [];
+          if (safeDeny.length > 0) {
+            const rm = restrictFn.call(agent.ctx.tools, { deny: safeDeny });
+            if (typeof rm === 'function') st.removeRestrict = rm;
+            diag.restrictedAgents = [...agentStates.values()].filter((x) => typeof x.removeRestrict === 'function').length;
+            diag.lastDeniedCount = safeDeny.length;
+            diag.lastError = '';
+            flushDiag();
+            return;
+          }
+        } catch (retryErr) {
+          diag.lastError = `restrict retry: ${retryErr?.message || String(retryErr)}`;
+          flushDiag();
+          warn(`[dsh-azure-glass] lazy-tools restrict retry failed: ${retryErr?.message || retryErr}`);
+          return;
+        }
+        diag.lastError = `restrict: ${err?.message || String(err)}`;
+        flushDiag();
+        warn(`[dsh-azure-glass] lazy-tools restrict failed: ${err?.message || err}`);
+      }
+    } finally {
+      restrictingAgents.delete(agent);
     }
   }
 
@@ -312,11 +334,11 @@ export function registerLazyTools(ctx, opts = {}) {
   function installAgent(agent, toolsSvc) {
     if (!agent || disposed || agentStates.has(agent)) return;
     const st = getState(agent);
+    restrictingAgents.add(agent);
     try {
       refreshAgentCatalog(agent, toolsSvc);
       const register = agent?.ctx?.tools?.register;
       if (typeof register === 'function') {
-        // 标准 JSON Schema 工具对象可直接被 DSH tools.register 接受（与 dsh-heybox-tools 一致），无需外部依赖
         const meta = createLazyMetaTools(buildAgentAccessor(agent), { defineTool: defineToolFn });
         let okCount = 0;
         for (const t of [meta.toolSearch, meta.deferExecuteTool, meta.lazyToolCall]) {
@@ -341,14 +363,17 @@ export function registerLazyTools(ctx, opts = {}) {
         });
       }
       diag.installedAgents = agentStates.size;
-      applyAgentRestriction(agent);
-      flushDiag();
     } catch (err) {
       diag.lastError = `installAgent: ${err?.message || String(err)}`;
       flushDiag();
       warn(`[dsh-azure-glass] lazy-tools installAgent skipped: ${err?.message || err}`);
       uninstallAgent(agent);
+      return;
+    } finally {
+      restrictingAgents.delete(agent);
     }
+    applyAgentRestriction(agent);
+    flushDiag();
   }
 
   function uninstallAgent(agent) {
@@ -457,6 +482,7 @@ export function registerLazyTools(ctx, opts = {}) {
 
     disposers.push(on.call(targetCtx, 'tools/change', () => {
       for (const agent of agentStates.keys()) {
+        if (restrictingAgents.has(agent)) continue;
         refreshAgentCatalog(agent, targetCtx.tools);
         applyAgentRestriction(agent);
       }

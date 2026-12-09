@@ -516,12 +516,12 @@ test('新版 DSH 官方 agent.ctx.tools.restrict({ deny }) 掩码隐藏 + 全局
       };
     };
     agent.ctx.tools.get = (name) => {
-      if (name === 'dsh_browser_click') {
+      if (name === 'bili_search') {
         return {
           name,
           async execute(args) {
             proxiedCalls.push([name, args]);
-            return { clicked: true, args };
+            return { ok: true, args };
           }
         };
       }
@@ -539,12 +539,17 @@ test('新版 DSH 官方 agent.ctx.tools.restrict({ deny }) 掩码隐藏 + 全局
     assert.ok(!activeDenied.has('memory_store'));
     assert.ok(!activeDenied.has('tool_search'));
 
-    // 通过 lazy_tool_call 走 tools.get().execute 代理直调被隐藏的工具
+    // 低敏工具（bili_search）走 tools.get().execute 代理直调；高敏分组（browser）无管线时安全降级为激活
     const lazy = agent._registered.get('lazy_tool_call');
-    const res = await lazy.execute({ toolName: 'dsh_browser_click', arguments: { q: 'ok' } });
-    assert.equal(res.ok, true);
+    const resLow = await lazy.execute({ toolName: 'bili_search', arguments: { q: 'ok' } });
+    assert.equal(resLow.ok, true);
     assert.equal(proxiedCalls.length, 1);
-    assert.deepEqual(proxiedCalls[0], ['dsh_browser_click', { q: 'ok' }]);
+    assert.deepEqual(proxiedCalls[0], ['bili_search', { q: 'ok' }]);
+
+    const resHigh = await lazy.execute({ toolName: 'dsh_browser_click', arguments: { q: 'ok' } });
+    assert.equal(resHigh.ok, true);
+    assert.match(resHigh.text, /activated/);
+    assert.ok(controller.getState(agent).activated.has('dsh_browser_click'));
 
     // agent/disposed 时自动解除 restrict 掩码
     await ctx.emit('agent/disposed', { agent });

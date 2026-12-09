@@ -1025,6 +1025,33 @@ export function registerModelManager(ctx, { registerRoute, withRequestGuard, set
     })
   });
 
+async function resolveSameOriginProviderApiKey(ctx, apiKeyEnv, baseURL) {
+  const ref = String(apiKeyEnv || '').trim();
+  const targetUrl = String(baseURL || '').trim();
+  if (!ref || !targetUrl) return '';
+  let targetOrigin = '';
+  try {
+    targetOrigin = new URL(targetUrl).origin;
+  } catch {
+    return '';
+  }
+  try {
+    const { providers } = await readLlmPiAiSection(ctx);
+    const matched = Object.values(providers || {}).some((p) => {
+      if (!p || typeof p !== 'object' || String(p.apiKeyEnv || '').trim() !== ref) return false;
+      try {
+        return new URL(String(p.baseURL || '').trim()).origin === targetOrigin;
+      } catch {
+        return false;
+      }
+    });
+    if (!matched) return '';
+    return await resolveStoredCredentialValue(ctx, ref);
+  } catch {
+    return '';
+  }
+}
+
   // POST /api/azure-glass/models/discover
   registerRoute({
     kind: 'exact',
@@ -1038,7 +1065,7 @@ export function registerModelManager(ctx, { registerRoute, withRequestGuard, set
         const protocol = VALID_PROTOCOLS.has(body?.api) ? body.api : 'openai-completions';
         let apiKey = String(body?.apiKey || '').trim();
         if (!apiKey && body?.apiKeyEnv) {
-          apiKey = await resolveStoredCredentialValue(ctx, String(body.apiKeyEnv).trim());
+          apiKey = await resolveSameOriginProviderApiKey(ctx, body.apiKeyEnv, baseURL);
         }
         const result = await fetchUpstreamModels({ baseURL, protocol, apiKey });
         sendJson(res, 200, { ok: true, endpoint: result.endpoint, models: result.models });
@@ -1067,7 +1094,7 @@ export function registerModelManager(ctx, { registerRoute, withRequestGuard, set
           if (!baseURL) throw new Error('请先填写有效的 API 地址 (Base URL) 再读取上游数据');
           let apiKey = String(body?.apiKey || '').trim();
           if (!apiKey && body?.apiKeyEnv) {
-            apiKey = await resolveStoredCredentialValue(ctx, String(body.apiKeyEnv).trim());
+            apiKey = await resolveSameOriginProviderApiKey(ctx, body.apiKeyEnv, baseURL);
           }
           const upstream = await fetchUpstreamModels({ baseURL, protocol, apiKey });
           const models = cleanIds.map((id) => {
