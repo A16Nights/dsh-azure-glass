@@ -558,3 +558,196 @@ test('新版 DSH 官方 agent.ctx.tools.restrict({ deny }) 掩码隐藏 + 全局
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('DSH 0.2.2-rc.5 真实 ToolsService.execute(ToolBatchInput) + restrict + preset/when 工具代理执行', async () => {
+  const dir = tmpDir();
+  try {
+    const ctx = makeFakeCtx();
+    const preHandlers = [];
+    const registered = new Map();
+    const activeDenied = new Set();
+    let toolsChangeCount = 0;
+    const executedLog = [];
+    let denyByApproval = false;
+
+    // 模拟真实 DSH：全局仅有 read，job_list 注册在 preset/agent scope 且带 when 条件
+    const presetDefs = new Map([
+      ['read', {
+        name: 'read',
+        description: 'Read file',
+        parameters: { type: 'object', properties: {} },
+        async execute() { return { text: 'file content' }; }
+      }],
+      ['job_list', {
+        name: 'job_list',
+        description: 'List background jobs',
+        parameters: { type: 'object', properties: { status: { type: 'string' } } },
+        when: () => true,
+        async execute(args, exec) {
+          executedLog.push({ name: 'job_list', args, hasSignal: Boolean(exec?.signal) });
+          if (args?.fail) throw new Error('boom from job_list');
+          return { jobs: ['job-1'], status: args?.status || 'all' };
+        },
+        output: {
+          render(_args, val) {
+            return [{ type: 'text', text: `Jobs(${val.status}): ${val.jobs.join(', ')}` }];
+          }
+        }
+      }]
+    ]);
+
+    const visibleDefs = (scope) => {
+      const map = new Map();
+      for (const [n, def] of presetDefs.entries()) {
+        if (scope && activeDenied.has(n)) continue;
+        if (!scope && n === 'job_list') continue; // 全局视图看不到 preset scope 的 job_list
+        map.set(n, def);
+      }
+      for (const [n, def] of registered.entries()) map.set(n, def);
+      return map;
+    };
+
+    const toolsSvc = {
+      register(tool) {
+        registered.set(tool.name, tool);
+        return () => registered.delete(tool.name);
+      },
+      restrict({ deny }) {
+        for (const n of deny) activeDenied.add(n);
+        toolsChangeCount += 1;
+        ctx.emit('tools/change');
+        return () => {
+          for (const n of deny) activeDenied.delete(n);
+          toolsChangeCount += 1;
+          ctx.emit('tools/change');
+        };
+      },
+      definitions(scope) {
+        return [...visibleDefs(scope).values()];
+      },
+      schemas(scope) {
+        return [...visibleDefs(scope).values()].map(({ name, description, parameters }) => ({ name, description, parameters }));
+      },
+      get(name, scope, toolSet) {
+        return toolSet !== undefined ? toolSet.view(scope).get(name) : visibleDefs(scope).get(name);
+      },
+      executable(name, scope, toolSet) {
+        if (toolSet !== undefined) return toolSet.view(scope).get(name);
+        const def = visibleDefs(scope).get(name);
+        // 严格模拟 DSH：不传 toolSet 时，带 when 条件的工具返回 undefined -> UNKNOWN_TOOL
+        return def && def.when === undefined ? def : undefined;
+      },
+      // 严格单参 ToolBatchInput（length === 1）
+      async execute(input) {
+        if (!input || !Array.isArray(input.calls)) {
+          throw new Error('Tool batch execution failed');
+        }
+        const results = [];
+        for (const block of input.calls) {
+          const parsedArgs = block.arguments ? JSON.parse(block.arguments) : {};
+          const tool = toolsSvc.executable(block.name, input.agent, input.toolSet);
+          // 先走 pre-execute 守卫与审批链
+          let idx = 0;
+          const next = async () => {
+            if (idx >= preHandlers.length) {
+              return denyByApproval ? { kind: 'deny', reason: 'user rejected approval' } : { kind: 'allow' };
+            }
+            const h = preHandlers[idx++];
+            return await h({ name: block.name, agent: input.agent }, next);
+          };
+          const decision = await next();
+          if (decision.kind === 'deny') {
+            results.push({
+              callId: block.id,
+              result: {
+                isError: true,
+                error: { message: decision.reason },
+                content: [{ type: 'text', text: `Error: ${decision.reason}` }]
+              }
+            });
+            continue;
+          }
+          if (!tool) {
+            results.push({
+              callId: block.id,
+              result: {
+                isError: true,
+                error: { message: `unknown tool "${block.name}"`, info: { name: 'ToolNotFoundError', code: 'UNKNOWN_TOOL' } },
+                content: [{ type: 'text', text: `Error: unknown tool "${block.name}"` }]
+              }
+            });
+            continue;
+          }
+          try {
+            const ret = await tool.execute(parsedArgs, { signal: input.signal, agent: input.agent });
+            const content = tool.output?.render ? tool.output.render(parsedArgs, ret) : [{ type: 'text', text: JSON.stringify(ret) }];
+            results.push({ callId: block.id, result: { isError: false, content } });
+          } catch (err) {
+            results.push({
+              callId: block.id,
+              result: {
+                isError: true,
+                error: { message: err.message },
+                content: [{ type: 'text', text: `Error: ${err.message}` }]
+              }
+            });
+          }
+        }
+        return { results, additionalContexts: [{ kind: 'note', text: 'ctx-extra' }], concluded: false };
+      }
+    };
+
+    assert.equal(toolsSvc.execute.length, 1, '模拟真实 DSH 单参 execute');
+
+    const agent = {
+      ctx: {
+        on(event, handler) {
+          if (event === 'tools/pre-execute') preHandlers.push(handler);
+          return () => {
+            const idx = preHandlers.indexOf(handler);
+            if (idx >= 0) preHandlers.splice(idx, 1);
+          };
+        },
+        tools: toolsSvc
+      }
+    };
+
+    registerLazyTools(ctx, { storeDir: dir, logger: ctx.logger, defineTool: fakeDefineTool });
+    await ctx.emit('agent/created', { agent });
+
+    // 确认 job_list 已被 restrict 掩码隐藏，且 read 仍可见
+    assert.ok(activeDenied.has('job_list'), 'job_list 已被 restrict 掩码');
+    assert.ok(!activeDenied.has('read'), 'read 保持可见');
+    const changeCountBefore = toolsChangeCount;
+
+    // 通过 lazy_tool_call 代理执行被掩码且带 when 的 preset 工具 job_list
+    const lazy = registered.get('lazy_tool_call');
+    const deferred = [];
+    const ac = new AbortController();
+    const res = await lazy.execute(
+      { toolName: 'job_list', arguments: { status: 'running' } },
+      { agent, signal: ac.signal, deferContext: (c) => deferred.push(c) }
+    );
+
+    assert.equal(res.ok, true, `预期成功，实际: ${res.text}`);
+    assert.equal(res.text, 'Jobs(running): job-1');
+    assert.equal(executedLog.length, 1);
+    assert.equal(executedLog[0].hasSignal, true, '透传了真实 AbortSignal');
+    assert.deepEqual(deferred, [{ kind: 'note', text: 'ctx-extra' }], '透传了 additionalContexts');
+    assert.equal(toolsChangeCount, changeCountBefore, '代理执行全程未动 restrict、零触发 tools/change，保住缓存');
+    assert.ok(activeDenied.has('job_list'), '代理执行后掩码保持原样');
+
+    // 工具内部抛错时返回 ok: false
+    const errRes = await lazy.execute({ toolName: 'job_list', arguments: { fail: true } }, { agent, signal: ac.signal });
+    assert.equal(errRes.ok, false);
+    assert.match(errRes.text, /boom from job_list/);
+
+    // 宿主审批拒绝时返回 ok: false（证明审批管线完整生效）
+    denyByApproval = true;
+    const deniedRes = await lazy.execute({ toolName: 'job_list', arguments: {} }, { agent, signal: ac.signal });
+    assert.equal(deniedRes.ok, false);
+    assert.match(deniedRes.text, /user rejected approval/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

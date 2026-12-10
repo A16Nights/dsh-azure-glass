@@ -275,7 +275,7 @@ export function createLazyMetaTools(accessor, opts = {}) {
       title: result?.isError ? 'Lazy tool call failed' : 'Lazy tool result',
       content: result?.content
     }),
-    execute: async (args) => {
+    execute: async (args, exec) => {
       const toolName = String(args?.toolName || '').trim();
       const toolArgs = args?.arguments && typeof args.arguments === 'object' ? args.arguments : {};
       if (!toolName || GUARD_TOOLS.includes(toolName)) {
@@ -290,12 +290,19 @@ export function createLazyMetaTools(accessor, opts = {}) {
         return { toolName, ok: false, text: `Tool "${toolName}" not found in catalog. Use tool_search first.` };
       }
       try {
-        const res = await accessor.executeProxied(toolName, toolArgs);
+        const res = await accessor.executeProxied(toolName, toolArgs, exec);
         if (res && res.__fallbackActivated) {
           return {
             toolName,
             ok: true,
             text: `Direct proxy executor unavailable on this host; "${toolName}" has been activated for next turn. Please call ${toolName} directly now.`
+          };
+        }
+        if (res && res.__proxyError) {
+          return {
+            toolName,
+            ok: false,
+            text: typeof res.text === 'string' && res.text ? res.text : `Proxy execution failed for "${toolName}".`
           };
         }
         const text = typeof res === 'string'
