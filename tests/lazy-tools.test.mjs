@@ -607,7 +607,7 @@ test('DSH 0.2.2-rc.5 真实 ToolsService.execute(ToolBatchInput) + restrict + pr
       return map;
     };
 
-    const toolsSvc = {
+    const rawToolsSvc = {
       register(tool) {
         registered.set(tool.name, tool);
         return () => registered.delete(tool.name);
@@ -697,7 +697,16 @@ test('DSH 0.2.2-rc.5 真实 ToolsService.execute(ToolBatchInput) + restrict + pr
       }
     };
 
+    // 模拟真实 Cordis Service Proxy：每次属性访问均返回新的 bound 函数（toolsSvc.execute !== toolsSvc.execute）
+    const toolsSvc = new Proxy(rawToolsSvc, {
+      get(target, prop, receiver) {
+        const val = Reflect.get(target, prop, receiver);
+        return typeof val === 'function' ? val.bind(target) : val;
+      }
+    });
+
     assert.equal(toolsSvc.execute.length, 1, '模拟真实 DSH 单参 execute');
+    assert.notEqual(toolsSvc.execute, toolsSvc.execute, '模拟 Cordis Proxy 每次属性读取返回新函数引用');
 
     const agent = {
       ctx: {

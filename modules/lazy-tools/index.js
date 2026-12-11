@@ -236,14 +236,16 @@ export function registerLazyTools(ctx, opts = {}) {
         if (!targetAgent) throw new Error('no active agent');
         const toolsSvc = globalToolsSvc ?? targetAgent.ctx?.tools ?? targetAgent.tools;
         // 1. 优先走宿主完整工具执行管线（保留审批策略、参数校验与 pre-execute 钩子）
+        const isExecuteMethod = typeof toolsSvc?.execute === 'function';
         const execFn =
-          typeof toolsSvc?.execute === 'function' ? toolsSvc.execute :
+          isExecuteMethod ? toolsSvc.execute :
           typeof toolsSvc?.call === 'function' ? toolsSvc.call :
           typeof toolsSvc?.invoke === 'function' ? toolsSvc.invoke :
           null;
         if (execFn) {
           // DSH 真实 ToolsService.execute(input: ToolBatchInput) 为单参 Batch API
-          const useBatchApi = execFn === toolsSvc?.execute && execFn.length === 1;
+          // 注意：Cordis Service Proxy 每次属性读取都返回新的 bound 函数，严禁用 execFn === toolsSvc.execute 做引用相等判断
+          const useBatchApi = isExecuteMethod && typeof execFn.length === 'number' && execFn.length === 1;
           if (useBatchApi) {
             const targetDef = resolveTargetDefinition(targetAgent, toolName, toolsSvc);
             const proxyToolSet = targetDef
