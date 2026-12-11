@@ -751,3 +751,45 @@ test('DSH 0.2.2-rc.5 真实 ToolsService.execute(ToolBatchInput) + restrict + pr
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('无活跃 agent 时启动、tools/change 与 GET state 均能采集全局工具目录统计', async () => {
+  const dir = tmpDir();
+  try {
+    const ctx = makeFakeCtx();
+    const globalTools = [...buildCatalog().values()];
+    ctx.tools = {
+      schemas: () => globalTools,
+      definitions: () => globalTools
+    };
+    ctx.agents = { list: () => [] };
+
+    const controller = registerLazyTools(ctx, {
+      storeDir: dir,
+      logger: ctx.logger,
+      defineTool: fakeDefineTool,
+      withRequestGuard: (_c, handler) => handler
+    });
+
+    // 尚未创建任何 agent 时，启动即已完成全局工具采集
+    assert.equal(controller.getStats().total, globalTools.length);
+    assert.ok(controller.getStats().groups.length > 0);
+
+    // 动态新增全局工具并触发 tools/change 后，state 路由能立刻看到最新数量
+    globalTools.push(makeTool('custom_ping', 'Custom ping tool'));
+    await ctx.emit('tools/change');
+    const stateRoute = ctx._registeredRoutes.find((r) => r.path === '/api/azure-glass/lazy-tools/state');
+    const res = {
+      statusCode: 0,
+      headers: {},
+      setHeader(k, v) { this.headers[k] = v; },
+      end(body) { this.body = body; }
+    };
+    await stateRoute.handler({ method: 'GET' }, res);
+    assert.equal(res.statusCode, 200);
+    const body = JSON.parse(res.body);
+    assert.equal(body.stats.total, globalTools.length);
+    assert.ok(body.stats.lazy > 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

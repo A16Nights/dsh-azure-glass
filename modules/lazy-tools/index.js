@@ -370,6 +370,22 @@ export function registerLazyTools(ctx, opts = {}) {
     });
   }
 
+  function refreshGlobalCatalog(toolsSvc) {
+    try {
+      const gSvc = toolsSvc ?? globalToolsSvc;
+      if (!gSvc) return;
+      if (typeof gSvc.definitions === 'function') {
+        try { syncDefinitions(gSvc.definitions()); } catch {}
+      }
+      if (typeof gSvc.schemas === 'function') {
+        try {
+          const schemas = gSvc.schemas();
+          if (Array.isArray(schemas) && schemas.length > 0) syncCatalog(schemas);
+        } catch {}
+      }
+    } catch {}
+  }
+
   function refreshAgentCatalog(agent, toolsSvc) {
     try {
       const st = getState(agent);
@@ -654,6 +670,7 @@ export function registerLazyTools(ctx, opts = {}) {
   }
 
   function mountAgentHooks(targetCtx) {
+    if (targetCtx?.tools) globalToolsSvc = targetCtx.tools;
     const on = targetCtx?.on;
     if (typeof on !== 'function') return;
 
@@ -668,12 +685,17 @@ export function registerLazyTools(ctx, opts = {}) {
     }));
 
     disposers.push(on.call(targetCtx, 'tools/change', () => {
+      refreshGlobalCatalog(targetCtx.tools);
       for (const agent of agentStates.keys()) {
         if (restrictingAgents.has(agent)) continue;
         refreshAgentCatalog(agent, targetCtx.tools);
         applyAgentRestriction(agent);
       }
+      flushDiag();
     }));
+
+    // 先采集全局工具目录（即使尚未创建任何会话/agent，仪表盘也能立即显示全部全局工具与分组统计）
+    refreshGlobalCatalog(targetCtx.tools);
 
     // 对已存活的 agent 立刻安装并采集工具目录
     try {
@@ -684,6 +706,7 @@ export function registerLazyTools(ctx, opts = {}) {
     } catch (err) {
       warn(`[dsh-azure-glass] lazy-tools initial agent scan skipped: ${err?.message || err}`);
     }
+    flushDiag();
   }
 
   // 在 DSH 宿主中按需注入 ['agents', 'tools'] 和 ['systemPrompt'] 服务；无 inject 的测试环境直接挂在 ctx 上
@@ -761,8 +784,10 @@ export function registerLazyTools(ctx, opts = {}) {
 
   const routes = {
     'GET /api/azure-glass/lazy-tools/state': async (_req, res) => {
-      // 每次拉状态前顺手刷新已存活 agent 的目录，保证统计实时准确
+      // 每次拉状态前同步全局目录与已存活 agent 目录，保证未发消息前也能立即展示真实统计
+      refreshGlobalCatalog();
       for (const agent of agentStates.keys()) refreshAgentCatalog(agent);
+      flushDiag();
       sendJson(res, 200, {
         ok: true,
         config: cfg,
