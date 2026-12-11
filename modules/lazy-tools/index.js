@@ -275,13 +275,25 @@ export function registerLazyTools(ctx, opts = {}) {
             try {
               const batch = await execFn.call(toolsSvc, batchInput);
               const extracted = extractBatchResult(batch, parentExec);
-              // PTC executor 仅允许 run_code 顶层直调时，自动降级为激活以便下轮在 run_code 内可见
-              if (extracted?.__proxyError && /only `run_code` is callable directly/i.test(extracted.text || '')) {
+              // PTC executor 仅允许 run_code 顶层直调，或宿主原生工具（如 plugin_manager）不支持嵌套 batch 时，
+              // 自动降级为临时激活，让模型下一轮走 DSH 原生顶层调用（保留完整审批与校验）
+              if (
+                extracted?.__proxyError &&
+                /(?:only `run_code` is callable directly|tool batch execution failed)/i.test(extracted.text || '')
+              ) {
                 getState(targetAgent).activated.add(toolName);
                 applyAgentRestriction(targetAgent);
                 return { __fallbackActivated: true };
               }
               return extracted;
+            } catch (err) {
+              const msg = String(err?.message || err || '');
+              if (/tool batch execution failed|only `run_code` is callable directly/i.test(msg)) {
+                getState(targetAgent).activated.add(toolName);
+                applyAgentRestriction(targetAgent);
+                return { __fallbackActivated: true };
+              }
+              throw err;
             } finally {
               decInFlight(targetAgent, toolName);
             }
