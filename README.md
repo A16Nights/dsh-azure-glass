@@ -8,7 +8,7 @@
 </picture>
 
 <p>
-  <a href="https://github.com/A16Nights/dsh-azure-glass/releases"><img src="https://img.shields.io/badge/Version-v0.2.9_Beta-f59e0b?style=flat-square&labelColor=1e293b" alt="Version v0.2.9 Beta"></a>
+  <a href="https://github.com/A16Nights/dsh-azure-glass/releases"><img src="https://img.shields.io/badge/Version-v0.2.10_Beta-f59e0b?style=flat-square&labelColor=1e293b" alt="Version v0.2.10 Beta"></a>
   <a href="https://github.com/A16Nights/dsh-azure-glass/stargazers"><img src="https://img.shields.io/github/stars/A16Nights/dsh-azure-glass?style=flat-square&label=Stars&color=38bdf8&labelColor=1e293b" alt="Stars"></a>
   <img src="https://img.shields.io/badge/DeepSeek_Harness-Desktop_%7C_Web-8b5cf6?style=flat-square&labelColor=1e293b" alt="DeepSeek Harness">
   <img src="https://img.shields.io/badge/Build_Deps-Zero-06b6d4?style=flat-square&labelColor=1e293b" alt="Zero Build Deps">
@@ -29,10 +29,10 @@
 </div>
 
 > [!WARNING]
-> **当前处于早期测试阶段（v0.2.9 Beta）**
+> **当前处于早期测试阶段（v0.2.10 Beta）**
 > 本插件仍在持续迭代与打磨中，部分功能、配置结构与界面细节可能会在后续版本中调整。如遇到问题或有改进建议，欢迎在 [Issues](https://github.com/A16Nights/dsh-azure-glass/issues) 反馈。
 
-**苍蓝琉璃工坊 · Azure Glass Atelier（`dsh-azure-glass`）** 采用零构建依赖设计，开箱即用，提供 **「设置页」** 与 **「右侧边栏」** 双入口工坊面板，集长会话性能加速、桌面级毛玻璃视觉定制、皮肤与插件更新管理、效率增强套件与上下文观察窗于一体。
+**苍蓝琉璃工坊 · Azure Glass Atelier（`dsh-azure-glass`）** 采用零构建依赖设计，开箱即用，提供 **「设置页」** 与 **「右侧边栏」** 双入口工坊面板，集长会话性能加速、桌面级毛玻璃视觉定制、皮肤与插件更新管理、智能模型与 API 管理、工具懒加载（Lazy Tools）、效率增强套件与上下文观察窗于一体（已适配 DSH `0.3.0`）。
 
 <table>
 <tr>
@@ -73,6 +73,16 @@ Antigravity 风格合并式会话锚点轨道（支持左/右侧停靠与悬停�
 <td width="50%" valign="top">
 <h4>🛠️ 效率增强套件 &amp; 🔭 上下文观察窗</h4>
 一站式内置 Cookie 431 防护、文件拖拽路径芯片、对话链接自绘右键菜单、会话全文检索跳转，以及输入框下方紧凑统计胶囊条、实时余额与独立背景观察窗。
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<h4>🧠 智能模型与 API 管理器</h4>
+接管官方「设置 → 模型」，支持拉取上游 <code>/models</code> 自动推断上下文/视觉/推理档位、单模型参数锁定、密钥脱敏管理与 <code>llm-pi-ai</code> 渠道热更新，并支持随时一键切回原生页。
+</td>
+<td width="50%" valign="top">
+<h4>🧲 工具懒加载引擎（Lazy Tools）</h4>
+支持 <code>proxy</code>（保前缀缓存代理直调）与 <code>activate</code>（按需动态激活）双模式、按分组三态控制与核心工具自保守卫，大幅压缩上下文工具定义 Token 消耗。
 </td>
 </tr>
 </table>
@@ -162,6 +172,14 @@ Antigravity 风格合并式会话锚点轨道（支持左/右侧停靠与悬停�
 - **输入框下方紧凑统计胶囊条**：实时展示当前会话上下文长度、Token 消耗、缓存命中率、压缩次数与账户实时余额。
 - **多源压缩次数统计**：自动合并统计 DSH 官方压缩与 `billion-context` 压缩/解压明细。
 - **独立弹窗背景定制**：观察窗浮层支持独立调节背景透明度（`15% ~ 98%`）、毛玻璃模糊半径（`0px ~ 40px`）与自定义底色，互不干扰其他系统弹窗。
+
+### 🧠 11. 智能模型与 API 管理器
+- **上游自动探测与能力推断**：填写渠道地址与 API Key 后自动请求上游 `/models`，按协议（OpenAI Completions / Responses、Anthropic Messages、Google Gemini）自动识别上下文窗口、最大输出、视觉输入模态与推理强度档位。
+- **单模型参数锁定与热更新**：支持对已调优的模型参数加锁防覆盖，保存后直接热更新 `llm-pi-ai` 配置与密钥，无需手动改 YAML；顶部提供「临时切回官方原生页」按钮随时对照。
+
+### 🧲 12. 工具懒加载引擎（Lazy Tools）
+- **保缓存双模式切换**：提供 `proxy`（代理直调，保持每轮工具列表恒定以保护隐式前缀缓存）与 `activate`（按需动态激活）两种模式，按工具分组灵活配置「常驻 / 懒加载 / 禁用」。
+- **仪表盘与安全护栏**：工坊内实时统计工具总数与预估节省 Token；核心读写/终端/记忆工具自动纳入自保守卫，高敏工具走原生审批降级。
 
 <h2 id="coexist">
 <picture>

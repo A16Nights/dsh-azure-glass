@@ -8,7 +8,7 @@
 </picture>
 
 <p>
-  <a href="https://github.com/A16Nights/dsh-azure-glass/releases"><img src="https://img.shields.io/badge/Version-v0.2.9_Beta-f59e0b?style=flat-square&labelColor=1e293b" alt="Version v0.2.9 Beta"></a>
+  <a href="https://github.com/A16Nights/dsh-azure-glass/releases"><img src="https://img.shields.io/badge/Version-v0.2.10_Beta-f59e0b?style=flat-square&labelColor=1e293b" alt="Version v0.2.10 Beta"></a>
   <a href="https://github.com/A16Nights/dsh-azure-glass/stargazers"><img src="https://img.shields.io/github/stars/A16Nights/dsh-azure-glass?style=flat-square&label=Stars&color=38bdf8&labelColor=1e293b" alt="Stars"></a>
   <img src="https://img.shields.io/badge/DeepSeek_Harness-Desktop_%7C_Web-8b5cf6?style=flat-square&labelColor=1e293b" alt="DeepSeek Harness">
   <img src="https://img.shields.io/badge/Build_Deps-Zero-06b6d4?style=flat-square&labelColor=1e293b" alt="Zero Build Deps">
@@ -29,10 +29,10 @@
 </div>
 
 > [!WARNING]
-> **Early Beta Release (v0.2.9 Beta)**
+> **Early Beta Release (v0.2.10 Beta)**
 > This plugin is under active development; some features, config schemas, and UI details may evolve. Bug reports and feature ideas are welcome in [Issues](https://github.com/A16Nights/dsh-azure-glass/issues).
 
-**Azure Glass Atelier (`dsh-azure-glass`)** ships with zero build dependencies and dual workshop entry points (**Settings Page** + **Right Sidebar**), combining smooth long-conversation performance, desktop-grade frosted glass visual customization, skin & plugin update management, built-in productivity addons, and a live context observer.
+**Azure Glass Atelier (`dsh-azure-glass`)** ships with zero build dependencies and dual workshop entry points (**Settings Page** + **Right Sidebar**), combining smooth long-conversation performance, desktop-grade frosted glass visual customization, skin & plugin update management, smart model/API management, Lazy Tools context trimming, built-in productivity addons, and a live context observer (DSH `0.3.0` compatible).
 
 <table>
 <tr>
@@ -63,6 +63,26 @@ Antigravity-style merged conversation anchor rail (left/right docking + hover pr
 <td width="50%" valign="top">
 <h4>✨ Neon Click/Trail FX &amp; Custom Avatars</h4>
 6 click effects + 2 cursor trails (theme-synced, rainbow, or custom color), plus independent User/Assistant avatar libraries with a built-in 1:1 crop studio and raw GIF support.
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<h4>🎭 Skin Studio &amp; 🔌 Plugin Update Center</h4>
+8 built-in dual-tone skins + local DSH v2 skin package import; concurrent update checks across installed plugins with one-click toggle, batch update, and copyable changelog cards.
+</td>
+<td width="50%" valign="top">
+<h4>🛠️ Productivity Suite &amp; 🔭 Context Observer</h4>
+Built-in Cookie 431 guard, drag-and-drop path chips, chat link context menus, full-text session search, and a compact context/cache/balance capsule bar below the composer.
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<h4>🧠 Smart Model &amp; API Manager</h4>
+Replaces the native Models settings with upstream <code>/models</code> discovery, automatic context/vision/reasoning-effort inference, per-model parameter locks, and hot <code>llm-pi-ai</code> updates.
+</td>
+<td width="50%" valign="top">
+<h4>🧲 Lazy Tools Engine</h4>
+Dual-mode (<code>proxy</code> cache-preserving forwarding &amp; <code>activate</code> on-demand loading) with per-group tri-state controls and core-tool guards to shrink tool-schema token overhead.
 </td>
 </tr>
 </table>
@@ -115,6 +135,18 @@ Antigravity-style merged conversation anchor rail (left/right docking + hover pr
 - **2 Cursor Trails**: Glowing Comet Tail and Twinkling Stardust.
 - **Customizable Appearance**: Theme dual-tone / Rainbow / Custom color modes, scale, glow intensity, opacity, and 4 blend modes (Screen / Normal / Lighten / Overlay).
 - **Custom User & Assistant Avatars**: Local images, animated GIFs (raw pass-through option), or URLs, with a built-in **1:1 interactive crop studio** and separate User / Assistant avatar libraries.
+
+### 🎭 7. Skin Studio & 🔌 8. Plugin Update Center
+- **Skin Studio**: Manages `~/.dsh/skins/` v2 packages with `.zip` import (Zip Slip protection & unsafe hook stripping) alongside 8 built-in adaptive day/night skins.
+- **Plugin Update Center**: Scans installed profile plugins, concurrently checks npm/GitHub updates, supports one-click enable/disable, batch updates, and copyable update summary cards.
+
+### 🛠️ 9. Productivity Suite & 🔭 10. Context Observer
+- **Built-in Addons (Auto-Yielding)**: Cookie 431 auto-guard, drag-and-drop path chips, themed chat file-link context menus, and background-indexed full-text conversation search—automatically yielding if standalone plugins are installed.
+- **Context Observer**: Compact bottom capsule showing live context length, token usage, cache hit rate, compaction counts, and provider balance, with customizable frosted-glass overlay styling.
+
+### 🧠 11. Smart Model & API Manager & 🧲 12. Lazy Tools
+- **Smart Model & API Manager**: Discovers upstream `/models` across OpenAI, Anthropic, and Gemini protocols, infers context window / max output / vision / reasoning efforts, locks tuned specs, and hot-updates `llm-pi-ai` providers.
+- **Lazy Tools**: Reduces prompt tool-schema tokens via `proxy` (KV-cache friendly) or `activate` modes with per-group tri-state toggles and live token-savings telemetry.
 
 <h2 id="coexist">
 <picture>
