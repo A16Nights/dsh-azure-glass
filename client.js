@@ -21,7 +21,7 @@ window.__ModuleLoader__.load({
     const jsxs = jsxRuntime.jsxs;
 
     const NS = 'dsh-azure-glass';
-    const PLUGIN_VERSION = '0.2.9';
+    const PLUGIN_VERSION = '0.2.10';
     const SECTION_SLOT = 'settings.section';
     const STYLE_ID = 'dsh-azure-glass-style';
     const CACHE_KEY = 'dsh_azure_glass_config_v3';
@@ -13075,7 +13075,22 @@ window.__ModuleLoader__.load({
         const loadModelMgrComp = () => {
           if (cachedModelMgrComp) return Promise.resolve(cachedModelMgrComp);
           if (!modelMgrLoadPromise) {
-            modelMgrLoadPromise = import(`${API_BASE}/model-manager-ui.js?v=${Date.now()}`)
+            const url = `${API_BASE}/model-manager-ui.js?v=${Date.now()}`;
+            modelMgrLoadPromise = fetch(url, { cache: 'no-store', credentials: 'same-origin' })
+              .then(async (res) => {
+                if (!res.ok) {
+                  let detail = '';
+                  try { detail = (await res.text()).slice(0, 160).trim(); } catch {}
+                  throw new Error(`HTTP ${res.status}${detail ? `: ${detail}` : ''}`);
+                }
+                const code = await res.text();
+                const blobUrl = URL.createObjectURL(new Blob([code], { type: 'text/javascript; charset=utf-8' }));
+                try {
+                  return await import(blobUrl);
+                } finally {
+                  URL.revokeObjectURL(blobUrl);
+                }
+              })
               .then((mod) => {
                 if (mod && typeof mod.createModelManagerComponent === 'function') {
                   cachedModelMgrComp = mod.createModelManagerComponent(React, API_BASE);

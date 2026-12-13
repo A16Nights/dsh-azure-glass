@@ -965,7 +965,7 @@ export function registerModelManager(ctx, { registerRoute, withRequestGuard, set
     kind: 'exact',
     path: '/api/azure-glass/model-manager-ui.js',
     handler: withRequestGuard(ctx, async (req, res) => {
-      if (setCors(req, res)) return;
+      if (setCors(req, res, 'application/javascript; charset=utf-8')) return;
       if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
       try {
         const code = fs.readFileSync(UI_MODULE_PATH, 'utf-8');

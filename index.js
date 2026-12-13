@@ -47,7 +47,7 @@ function readPluginVersion() {
     const parsed = JSON.parse(raw);
     if (typeof parsed?.version === 'string' && parsed.version.trim()) return parsed.version.trim();
   } catch {}
-  return '0.2.9';
+  return '0.2.10';
 }
 const GITHUB_REPO = 'A16Nights/dsh-azure-glass';
 const GITHUB_RELEASES_URL = `https://github.com/${GITHUB_REPO}/releases`;
@@ -559,8 +559,8 @@ function structuralRejectionReason(req) {
   for (const header of ['origin', 'referer']) {
     const raw = req?.headers?.[header];
     if (typeof raw !== 'string' || raw.trim() === '') continue;
-    if (header === 'referer' && isDesktopRelayReferer(raw)) {
-      if (req.headers.origin !== undefined || req.headers['sec-fetch-site'] !== undefined) {
+    if (isDesktopRelayReferer(raw)) {
+      if (site === 'cross-site') {
         return 'desktop-relay-markers';
       }
       continue;
@@ -634,8 +634,11 @@ function setCors(req, res, contentType = 'application/json; charset=utf-8') {
 }
 
 function withRequestGuard(ctx, handler) {
-  return async (req, res) => {
-    const rejected = rejectionForRequest(req, ctx);
+  return async (req, res, peer) => {
+    const structReason = structuralRejectionReason(req);
+    const rejected = structReason !== undefined
+      ? { status: 403, error: 'forbidden' }
+      : (peer ? undefined : rejectionForRequest(req, ctx));
     if (rejected) {
       res.statusCode = rejected.status;
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -643,7 +646,7 @@ function withRequestGuard(ctx, handler) {
       res.end(JSON.stringify({ ok: false, error: rejected.error }));
       return;
     }
-    return await handler(req, res, ctx);
+    return await handler(req, res, ctx, peer);
   };
 }
 
