@@ -103,6 +103,43 @@ export function registerLazyTools(ctx, opts = {}) {
     }
   }
 
+  function readServiceDefinitions(svc, scope) {
+    if (!svc) return [];
+    const results = [];
+    const seen = new Set();
+    const pushAll = (list) => {
+      if (!Array.isArray(list)) return;
+      for (const item of list) {
+        if (item && typeof item.name === 'string' && !seen.has(item.name)) {
+          seen.add(item.name);
+          results.push(item);
+        }
+      }
+    };
+    if (typeof svc.definitions === 'function') {
+      try { pushAll(scope !== undefined ? svc.definitions(scope) : svc.definitions()); } catch {}
+    }
+    if (typeof svc.getAll === 'function') {
+      try { pushAll(scope !== undefined ? svc.getAll(scope) : svc.getAll()); } catch {}
+    }
+    // DSH 0.3.0 PTC 模式下 root.getAll 仅含 run_code，registrations.getAll 可获取底层绑定工具
+    if (typeof svc.registrations?.getAll === 'function') {
+      try { pushAll(scope !== undefined ? svc.registrations.getAll(scope) : svc.registrations.getAll()); } catch {}
+    }
+    return results;
+  }
+
+  function readServiceSchemas(svc, scope) {
+    if (!svc) return [];
+    if (typeof svc.schemas === 'function') {
+      try {
+        const list = scope !== undefined ? svc.schemas(scope) : svc.schemas();
+        if (Array.isArray(list) && list.length > 0) return list;
+      } catch {}
+    }
+    return readServiceDefinitions(svc, scope);
+  }
+
   function syncDefinitions(defs, st) {
     if (!Array.isArray(defs)) return;
     for (const d of defs) {
@@ -197,14 +234,33 @@ export function registerLazyTools(ctx, opts = {}) {
         }
       } catch {}
     }
-    // 兜底：若目标工具在当前 agent 的 restrict 掩码下且尚未缓存定义，则在防重入保护下短暂读取一次 definitions 再立刻恢复
-    if (st && typeof st.removeRestrict === 'function' && typeof agentTools?.definitions === 'function' && !restrictingAgents.has(agent)) {
+    if (typeof toolsSvc?.registered === 'function') {
+      try {
+        const rDef = toolsSvc.registered(toolName, agent) ?? toolsSvc.registered(toolName);
+        if (rDef && typeof rDef.execute === 'function') {
+          if (st?.definitions) st.definitions.set(toolName, rDef);
+          return rDef;
+        }
+      } catch {}
+    }
+    if (typeof toolsSvc?.registrations?.get === 'function') {
+      try {
+        const regDef = toolsSvc.registrations.get(toolName, agent) ?? toolsSvc.registrations.get(toolName);
+        if (regDef && typeof regDef.execute === 'function') {
+          if (st?.definitions) st.definitions.set(toolName, regDef);
+          return regDef;
+        }
+      } catch {}
+    }
+    // 兜底：若目标工具在当前 agent 的 restrict 掩码下且尚未缓存定义，则在防重入保护下短暂读取一次 definitions/getAll 再立刻恢复
+    const canReadAgentDefs = typeof agentTools?.definitions === 'function' || typeof agentTools?.getAll === 'function';
+    if (st && typeof st.removeRestrict === 'function' && canReadAgentDefs && !restrictingAgents.has(agent)) {
       restrictingAgents.add(agent);
       try {
         try { st.removeRestrict(); } catch {}
         st.removeRestrict = undefined;
         try {
-          const defs = agentTools.definitions(agent);
+          const defs = readServiceDefinitions(agentTools, agent);
           syncDefinitions(defs, st);
         } catch {}
       } finally {
@@ -277,12 +333,27 @@ export function registerLazyTools(ctx, opts = {}) {
             try {
               const batch = await execFn.call(toolsSvc, batchInput);
               const extracted = extractBatchResult(batch, parentExec);
-              // PTC executor 仅允许 run_code 顶层直调，或宿主原生工具（如 plugin_manager）不支持嵌套 batch 时，
-              // 自动降级为临时激活，让模型下一轮走 DSH 原生顶层调用（保留完整审批与校验）
-              if (
+              // DSH 0.3.0 移除了 toolSet 覆写：受 restrict 隐藏的工具走 toolsSvc.execute 会报 unknown tool
+              // 低敏只读工具直接走 targetDef.execute，高敏或 PTC/嵌套 batch 失败则自动降级为临时激活
+              const isUnknownOrNestedErr =
                 extracted?.__proxyError &&
-                /(?:only `run_code` is callable directly|tool batch execution failed)/i.test(extracted.text || '')
-              ) {
+                /(?:only `run_code` is callable directly|tool batch execution failed|unknown tool)/i.test(extracted.text || '');
+              if (isUnknownOrNestedErr) {
+                const isUnknownTool = /unknown tool/i.test(extracted.text || '');
+                const group = classifyToolGroup(toolName);
+                if (isUnknownTool && !SENSITIVE_PROXY_GROUPS.has(group) && targetDef && typeof targetDef.execute === 'function') {
+                  const reqFields = Array.isArray(targetDef.parameters?.required) ? targetDef.parameters.required : [];
+                  for (const key of reqFields) {
+                    if (!args || args[key] === undefined) {
+                      throw new Error(`Missing required argument "${key}" for tool "${toolName}"`);
+                    }
+                  }
+                  return await targetDef.execute(args, {
+                    agent: targetAgent,
+                    ctx: targetAgent.ctx,
+                    signal
+                  });
+                }
                 getState(targetAgent).activated.add(toolName);
                 applyAgentRestriction(targetAgent);
                 return { __fallbackActivated: true };
@@ -290,7 +361,22 @@ export function registerLazyTools(ctx, opts = {}) {
               return extracted;
             } catch (err) {
               const msg = String(err?.message || err || '');
-              if (/tool batch execution failed|only `run_code` is callable directly/i.test(msg)) {
+              if (/tool batch execution failed|only `run_code` is callable directly|unknown tool/i.test(msg)) {
+                const isUnknownTool = /unknown tool/i.test(msg);
+                const group = classifyToolGroup(toolName);
+                if (isUnknownTool && !SENSITIVE_PROXY_GROUPS.has(group) && targetDef && typeof targetDef.execute === 'function') {
+                  const reqFields = Array.isArray(targetDef.parameters?.required) ? targetDef.parameters.required : [];
+                  for (const key of reqFields) {
+                    if (!args || args[key] === undefined) {
+                      throw new Error(`Missing required argument "${key}" for tool "${toolName}"`);
+                    }
+                  }
+                  return await targetDef.execute(args, {
+                    agent: targetAgent,
+                    ctx: targetAgent.ctx,
+                    signal
+                  });
+                }
                 getState(targetAgent).activated.add(toolName);
                 applyAgentRestriction(targetAgent);
                 return { __fallbackActivated: true };
@@ -376,15 +462,10 @@ export function registerLazyTools(ctx, opts = {}) {
     try {
       const gSvc = toolsSvc ?? globalToolsSvc;
       if (!gSvc) return;
-      if (typeof gSvc.definitions === 'function') {
-        try { syncDefinitions(gSvc.definitions()); } catch {}
-      }
-      if (typeof gSvc.schemas === 'function') {
-        try {
-          const schemas = gSvc.schemas();
-          if (Array.isArray(schemas) && schemas.length > 0) syncCatalog(schemas);
-        } catch {}
-      }
+      const defs = readServiceDefinitions(gSvc);
+      if (defs.length > 0) syncDefinitions(defs);
+      const schemas = readServiceSchemas(gSvc);
+      if (schemas.length > 0) syncCatalog(schemas);
     } catch {}
   }
 
@@ -393,24 +474,17 @@ export function registerLazyTools(ctx, opts = {}) {
       const st = getState(agent);
       const gSvc = toolsSvc ?? globalToolsSvc;
       const aSvc = agent?.ctx?.tools;
-      // 同步完整工具定义（含 execute / output.render），供 proxy 模式构造单工具 toolSet
-      if (typeof gSvc?.definitions === 'function') {
-        try { syncDefinitions(gSvc.definitions(), st); } catch {}
+      // 同步完整工具定义（含 execute / output.render），同时兼容 DSH 0.2.x definitions() 与 0.3.0 getAll()
+      const gDefs = readServiceDefinitions(gSvc);
+      if (gDefs.length > 0) syncDefinitions(gDefs, st);
+      const aDefs = readServiceDefinitions(aSvc, agent);
+      if (aDefs.length > 0) syncDefinitions(aDefs, st);
+      // 优先从全局未受限目录获取完整工具清单；若无则退回当前 agent 视角
+      let schemas = readServiceSchemas(gSvc);
+      if (schemas.length === 0) {
+        schemas = readServiceSchemas(aSvc, agent);
       }
-      if (typeof aSvc?.definitions === 'function') {
-        try { syncDefinitions(aSvc.definitions(agent), st); } catch {}
-      }
-      // 优先从全局未受限的 toolsSvc.schemas() 获取完整目录；若无则退回当前 agent 的 schemas
-      let schemas = null;
-      if (typeof gSvc?.schemas === 'function') {
-        try { schemas = gSvc.schemas(); } catch {}
-      }
-      if (!Array.isArray(schemas) || schemas.length === 0) {
-        if (typeof aSvc?.schemas === 'function') {
-          try { schemas = aSvc.schemas(agent); } catch {}
-        }
-      }
-      if (Array.isArray(schemas) && schemas.length > 0) {
+      if (schemas.length > 0) {
         syncCatalog(schemas);
         for (const s of schemas) {
           if (typeof s?.name === 'string' && !isMetaTool(s.name)) {
@@ -445,26 +519,16 @@ export function registerLazyTools(ctx, opts = {}) {
         return;
       }
 
-      // 读取该 agent 当前可见的全部候选工具（此时已释放旧 restrict，同时缓存完整 definitions 供 proxy 模式使用）
-      if (typeof agent.ctx.tools.definitions === 'function') {
-        try {
-          const fullDefs = agent.ctx.tools.definitions(agent) || [];
-          syncDefinitions(fullDefs, st);
-        } catch {}
+      // 读取该 agent 当前可见的全部候选工具（此时已释放旧 restrict，兼容 DSH 0.2.x definitions/schemas 与 0.3.0 getAll）
+      const agentDefs = readServiceDefinitions(agent.ctx.tools, agent);
+      if (agentDefs.length > 0) syncDefinitions(agentDefs, st);
+      const globalDefs = readServiceDefinitions(globalToolsSvc);
+      if (globalDefs.length > 0) syncDefinitions(globalDefs, st);
+
+      let candidateSchemas = readServiceSchemas(agent.ctx.tools, agent);
+      if (candidateSchemas.length === 0) {
+        candidateSchemas = readServiceSchemas(globalToolsSvc);
       }
-      if (typeof globalToolsSvc?.definitions === 'function') {
-        try {
-          syncDefinitions(globalToolsSvc.definitions() || [], st);
-        } catch {}
-      }
-      let candidateSchemas = [];
-      try {
-        if (typeof agent.ctx.tools.schemas === 'function') {
-          candidateSchemas = agent.ctx.tools.schemas(agent) || [];
-        } else if (typeof globalToolsSvc?.schemas === 'function') {
-          candidateSchemas = globalToolsSvc.schemas() || [];
-        }
-      } catch {}
 
       syncCatalog(candidateSchemas);
       for (const s of candidateSchemas) {
@@ -476,7 +540,7 @@ export function registerLazyTools(ctx, opts = {}) {
       const deny = [];
       for (const s of candidateSchemas) {
         const name = s?.name;
-        if (typeof name !== 'string' || isMetaTool(name) || GUARD_TOOLS.includes(name)) continue;
+        if (typeof name !== 'string' || name === 'run_code' || isMetaTool(name) || GUARD_TOOLS.includes(name)) continue;
         const disposition = evaluateToolDisposition(name, cfg);
         if (disposition === 'disabled') {
           deny.push(name);
@@ -501,9 +565,9 @@ export function registerLazyTools(ctx, opts = {}) {
       } catch (err) {
         try {
           const globalNames = new Set(
-            (typeof globalToolsSvc?.schemas === 'function' ? globalToolsSvc.schemas() : [])
+            readServiceSchemas(globalToolsSvc)
               .map((x) => x?.name)
-              .filter(Boolean)
+              .filter((n) => Boolean(n) && n !== 'run_code')
           );
           const safeDeny = globalNames.size > 0 ? deny.filter((n) => globalNames.has(n)) : [];
           if (safeDeny.length > 0) {

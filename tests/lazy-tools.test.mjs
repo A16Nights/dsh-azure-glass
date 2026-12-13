@@ -802,3 +802,107 @@ test('无活跃 agent 时启动、tools/change 与 GET state 均能采集全局�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('DSH 0.3.0 ToolsService（getAll + restrict 禁 run_code + 忽略 toolSet 的 execute）全链路代理与降级', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lazy-tools-030-'));
+  try {
+    let pingCalls = 0;
+    const allTools = [
+      { ...makeTool('read', 'Read file'), execute: async () => ({ text: 'read-ok' }) },
+      { ...makeTool('run_code', 'PTC runner'), execute: async () => ({ text: 'ptc-ok' }) },
+      { ...makeTool('custom_ping', 'Custom ping tool'), execute: async (args) => { pingCalls += 1; return { text: `pong:${args.msg}` }; } },
+      { ...makeTool('windows_computer_use_click', 'Desktop click'), execute: async () => ({ text: 'clicked' }) }
+    ];
+    let deniedSet = new Set();
+    const agentRegistered = [];
+
+    const toolsSvc = {
+      getAll(scope) {
+        if (!scope) return [...allTools];
+        return [...allTools.filter((t) => !deniedSet.has(t.name)), ...agentRegistered];
+      },
+      registered(name) {
+        return allTools.find((t) => t.name === name);
+      },
+      register(def) {
+        agentRegistered.push(def);
+        return () => {
+          const i = agentRegistered.indexOf(def);
+          if (i >= 0) agentRegistered.splice(i, 1);
+        };
+      },
+      restrict({ deny = [] }) {
+        if (deny.includes('run_code')) {
+          throw new Error('tools.restrict() cannot name reserved PTC program entry "run_code"');
+        }
+        deniedSet = new Set(deny);
+        return () => { deniedSet = new Set(); };
+      },
+      async execute(input) {
+        // 仿真 DSH 0.3.0：忽略 input.toolSet，只认 agent 当前未受限的工具
+        const call = input.calls[0];
+        if (deniedSet.has(call.name)) {
+          return { results: [{ isError: true, error: { message: `unknown tool "${call.name}"` } }] };
+        }
+        const def = allTools.find((t) => t.name === call.name);
+        return { results: [{ isError: false, value: await def.execute(JSON.parse(call.arguments || '{}')) }] };
+      }
+    };
+
+    const listeners = new Map();
+    const agent = {
+      id: 'agent-030',
+      ctx: {
+        tools: toolsSvc,
+        on(ev, fn) {
+          if (!listeners.has(ev)) listeners.set(ev, []);
+          listeners.get(ev).push(fn);
+          return () => {};
+        }
+      }
+    };
+
+    const ctx = {
+      tools: toolsSvc,
+      agents: { list: () => [agent] },
+      get(k) { return this[k]; },
+      inject(deps, cb) { cb(ctx); return () => {}; },
+      on(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+        return () => {};
+      }
+    };
+
+    const routes = [];
+    registerLazyTools(ctx, {
+      storeDir: dir,
+      registerRoute: (r) => routes.push(r),
+      withRequestGuard: (_c, h) => h,
+      setCors: () => false,
+      readJsonBody: async () => ({}),
+      sendJson: (res, code, data) => { res.statusCode = code; res.end(JSON.stringify(data)); }
+    });
+
+    // 1. run_code 不在 deny 中，custom_ping 和 windows_computer_use_click 被正确隐藏
+    assert.ok(!deniedSet.has('run_code'));
+    assert.ok(!deniedSet.has('read'));
+    assert.ok(deniedSet.has('custom_ping'));
+    assert.ok(deniedSet.has('windows_computer_use_click'));
+
+    // 2. 低敏工具 custom_ping 在 DSH 0.3.0 execute 报 unknown tool 时自动走 targetDef.execute 代理成功
+    const lazyCall = agentRegistered.find((t) => t.name === 'lazy_tool_call');
+    assert.ok(lazyCall);
+    const r1 = await lazyCall.execute({ toolName: 'custom_ping', arguments: { msg: 'hi' } }, { agent });
+    assert.equal(pingCalls, 1);
+    assert.match(JSON.stringify(r1), /pong:hi/);
+    assert.ok(deniedSet.has('custom_ping'), 'proxy 模式低敏直调后不破坏 deny 掩码');
+
+    // 3. 高敏桌面工具自动降级为临时激活以保留原生审批
+    const r2 = await lazyCall.execute({ toolName: 'windows_computer_use_click', arguments: {} }, { agent });
+    assert.match(JSON.stringify(r2), /has been activated for next turn/i);
+    assert.ok(!deniedSet.has('windows_computer_use_click'), '高敏工具降级激活后从 deny 中放行');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
