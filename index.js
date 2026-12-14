@@ -48,7 +48,7 @@ function readPluginVersion() {
     const parsed = JSON.parse(raw);
     if (typeof parsed?.version === 'string' && parsed.version.trim()) return parsed.version.trim();
   } catch {}
-  return '0.2.12';
+  return '0.2.13';
 }
 const GITHUB_REPO = 'A16Nights/dsh-azure-glass';
 const GITHUB_RELEASES_URL = `https://github.com/${GITHUB_REPO}/releases`;

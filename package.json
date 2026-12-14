@@ -1,6 +1,6 @@
 {
   "name": "dsh-azure-glass",
-  "version": "0.2.12",
+  "version": "0.2.13",
   "description": "[测试版] 苍蓝琉璃工坊（Azure Glass Atelier）—— DeepSeek Harness (DSH) 一站式全能工坊：性能引擎、琉璃美学、皮肤与插件更新中心、智能模型与 API 管理、工具懒加载（Lazy Tools）、效率增强套件与上下文观察窗。",
   "type": "module",
   "main": "./index.js",
