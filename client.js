@@ -11194,7 +11194,12 @@ window.__ModuleLoader__.load({
                 children: filtered.map((p) => {
                   const u = p.updateInfo;
                   const busy = busyMap[p.name];
-                  const sourceTag = p.sourceKind === 'npm' ? 'npm' : (p.sourceKind === 'github' ? 'GitHub' : (p.sourceKind === 'local-link' ? '本地链接' : '离线包'));
+                  const sourceTag = ({
+                    npm: 'npm',
+                    github: p.githubRef ? 'GitHub · ' + p.githubRef : 'GitHub',
+                    'unsupported-github': 'GitHub · 手动更新',
+                    'local-link': '本地链接'
+                  })[p.sourceKind] || '离线包';
                   const repoUrl = p.repoUrl
                     || (p.githubRepo ? `https://github.com/${p.githubRepo}` : '')
                     || (p.sourceKind === 'npm' ? `https://www.npmjs.com/package/${encodeURIComponent(p.name).replace(/%2F/gi, '/')}` : '');

@@ -19,7 +19,7 @@ const execFileAsync = promisify(execFile);
 
 const SAFE_PKG_NAME_RE = /^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+$/i;
 const UPDATE_CACHE_TTL_MS = 3 * 60 * 1000;
-let updateCheckCache = { at: 0, results: {} };
+let updateCheckCache = { at: 0, profileDir: null, results: new Map() };
 
 function resolveDshHome() {
   try {
@@ -62,15 +62,30 @@ export function resolveProfileContext(pluginDir) {
   return null;
 }
 
-function compareSemver(a, b) {
-  const pa = String(a || '').replace(/^v/i, '').split('-')[0].split('.').map((n) => Number.parseInt(n, 10) || 0);
-  const pb = String(b || '').replace(/^v/i, '').split('-')[0].split('.').map((n) => Number.parseInt(n, 10) || 0);
-  for (let i = 0; i < Math.max(pa.length, pb.length, 3); i++) {
-    const da = pa[i] || 0;
-    const db = pb[i] || 0;
-    if (da !== db) return da > db ? 1 : -1;
+// Compare numeric prerelease identifiers numerically; build metadata has no precedence.
+export function compareSemver(a, b) {
+  function parse(value) {
+    const raw = String(value || '').trim().replace(/^v/i, '').split('+', 1)[0];
+    const dash = raw.indexOf('-');
+    const core = dash < 0 ? raw : raw.slice(0, dash);
+    const pre = dash < 0 ? [] : raw.slice(dash + 1).split('.');
+    return { parts: core.split('.').map(n => Number.parseInt(n, 10) || 0), pre };
   }
-  return 0;
+  const x = parse(a), y = parse(b);
+  for (let i = 0; i < 3; i++) {
+    const diff = (x.parts[i] || 0) - (y.parts[i] || 0);
+    if (diff) return Math.sign(diff);
+  }
+  if (!x.pre.length || !y.pre.length) return Math.sign(y.pre.length - x.pre.length);
+  for (let i = 0; i < Math.min(x.pre.length, y.pre.length); i++) {
+    const left = x.pre[i], right = y.pre[i];
+    if (left === right) continue;
+    const ln = /^\d+$/.test(left), rn = /^\d+$/.test(right);
+    if (ln !== rn) return ln ? -1 : 1;
+    if (ln && left.length !== right.length) return left.length > right.length ? 1 : -1;
+    return left > right ? 1 : -1;
+  }
+  return Math.sign(x.pre.length - y.pre.length);
 }
 
 function parsePatchDisabledMap(patchPath) {
@@ -127,9 +142,13 @@ function classifySource(spec) {
   const s = String(spec || '').trim();
   if (s.startsWith('link:')) return { kind: 'local-link', spec: s };
   if (s.startsWith('file:')) return { kind: 'local-file', spec: s };
-  const ghMatch = s.match(/^(?:github:|git\+https:\/\/github\.com\/)([^/#]+)\/([^/#.]+?)(?:\.git)?(?:#(.+))?$/i);
-  if (ghMatch) {
-    return { kind: 'github', owner: ghMatch[1], repo: ghMatch[2], ref: ghMatch[3] || '', spec: s };
+  const ghPrefix = /^(?:github:|(?:git\+)?https:\/\/github\.com\/)/i;
+  if (ghPrefix.test(s)) {
+    const match = s.replace(ghPrefix, '').match(/^([a-z0-9_-]+)\/([a-z0-9_.-]+?)(?:\.git)?(?:#([a-z0-9_./-]+))?$/i);
+    if (!match || [match[2], ...(match[3]?.split('/') || [])].some(p => !p || p === '.' || p === '..')) {
+      return { kind: 'unsupported-github', spec: s };
+    }
+    return { kind: 'github', owner: match[1], repo: match[2], ref: match[3] || '', spec: s };
   }
   return { kind: 'npm', spec: s };
 }
@@ -212,20 +231,22 @@ export function listInstalledPlugins(pluginDir) {
       else if (anyExplicitlyEnabled) enabled = true;
     }
 
-    const cached = updateCheckCache.results[pkgName] || null;
+    const version = installedVersion || String(spec).replace(/^[\^~]/, '');
+    const cached = updateCheckCache.profileDir === prof.profileDir ? updateCheckCache.results.get(pkgName) : null;
     plugins.push({
       name: pkgName,
       spec: String(spec),
       sourceKind: src.kind,
       githubRepo: src.kind === 'github' ? `${src.owner}/${src.repo}` : '',
       repoUrl,
-      installedVersion: installedVersion || String(spec).replace(/^[\^~]/, ''),
+      installedVersion: version,
+      githubRef: src.ref || '',
       description,
       requiresDsh,
       rowIds,
       enabled,
       isSelf: pkgName === 'dsh-azure-glass',
-      updateInfo: cached
+      updateInfo: cached && cached.spec === String(spec) && cached.version === version ? cached.info : null
     });
   }
 
@@ -238,7 +259,7 @@ export function listInstalledPlugins(pluginDir) {
     ok: true,
     profileName: prof.profileName,
     count: plugins.length,
-    checkedAt: updateCheckCache.at,
+    checkedAt: updateCheckCache.profileDir === prof.profileDir && plugins.every(p => p.updateInfo) ? updateCheckCache.at : 0,
     plugins
   };
 }
@@ -247,6 +268,9 @@ async function fetchLatestForPlugin(item) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 7000);
   try {
+    if (item.sourceKind === 'unsupported-github') {
+      return { checked: false, error: '此 GitHub 依赖选择器需要手动更新' };
+    }
     if (item.sourceKind === 'npm') {
       const r = await fetch(`https://registry.npmjs.org/${encodeURIComponent(item.name)}/latest`, {
         headers: { Accept: 'application/json', 'User-Agent': 'dsh-azure-glass' },
@@ -261,7 +285,7 @@ async function fetchLatestForPlugin(item) {
     }
 
     if (item.sourceKind === 'github' && item.githubRepo) {
-      const r = await fetch(`https://raw.githubusercontent.com/${item.githubRepo}/HEAD/package.json`, {
+      const r = await fetch(`https://raw.githubusercontent.com/${item.githubRepo}/${item.githubRef || 'HEAD'}/package.json`, {
         headers: { 'User-Agent': 'dsh-azure-glass' },
         signal: controller.signal
       });
@@ -286,23 +310,26 @@ export async function checkAllPluginUpdates(pluginDir, { force = false } = {}) {
   if (!listed.ok) return listed;
 
   const now = Date.now();
-  if (!force && updateCheckCache.at && (now - updateCheckCache.at) < UPDATE_CACHE_TTL_MS) {
+  if (!force && listed.checkedAt && (now - listed.checkedAt) < UPDATE_CACHE_TTL_MS) {
     return listed;
   }
 
   const queue = [...listed.plugins];
-  const results = {};
+  const profileDir = resolveProfileContext(pluginDir)?.profileDir;
+  const results = new Map();
   const concurrency = 6;
   const workers = Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
     while (queue.length > 0) {
       const item = queue.shift();
       if (!item) break;
-      results[item.name] = await fetchLatestForPlugin(item);
+      results.set(item.name, {
+        spec: item.spec, version: item.installedVersion, info: await fetchLatestForPlugin(item)
+      });
     }
   });
   await Promise.all(workers);
 
-  updateCheckCache = { at: Date.now(), results };
+  updateCheckCache = { at: Date.now(), profileDir, results };
   return listInstalledPlugins(pluginDir);
 }
 
@@ -396,20 +423,23 @@ export async function updateInstalledPlugin(ctx, pluginDir, pkgName) {
   if (!listed.ok) return { ok: false, error: listed.error };
   const item = listed.plugins.find((p) => p.name === pkgName);
   if (!item) return { ok: false, error: 'plugin not found in profile' };
+  if (item.sourceKind === 'unsupported-github') {
+    return { ok: false, error: '此 GitHub 依赖选择器需要手动更新' };
+  }
   if (item.sourceKind !== 'npm' && item.sourceKind !== 'github') {
     return { ok: false, error: '本地链接/离线包不支持自动在线更新' };
   }
 
   const targetSpec = item.sourceKind === 'npm'
     ? `${item.name}@latest`
-    : `github:${item.githubRepo}`;
+    : `github:${item.githubRepo}${item.githubRef ? '#' + item.githubRef : ''}`;
 
   // 1. Try host pluginManager if available
   try {
     const pm = typeof ctx?.get === 'function' ? ctx.get('pluginManager') : null;
     if (pm && typeof pm.install === 'function') {
       await pm.install(targetSpec);
-      delete updateCheckCache.results[pkgName];
+      updateCheckCache.results.delete(pkgName);
       return { ok: true, pkgName, spec: targetSpec, via: 'pluginManager', needsRestart: true };
     }
   } catch {}
@@ -433,7 +463,7 @@ export async function updateInstalledPlugin(ctx, pluginDir, pkgName) {
         timeout: 120000,
         windowsHide: true
       });
-      delete updateCheckCache.results[pkgName];
+      updateCheckCache.results.delete(pkgName);
       return {
         ok: true,
         pkgName,
@@ -476,7 +506,7 @@ export async function updateInstalledPlugin(ctx, pluginDir, pkgName) {
         windowsHide: true,
         shell: process.platform === 'win32'
       });
-      delete updateCheckCache.results[pkgName];
+      updateCheckCache.results.delete(pkgName);
       return {
         ok: true,
         pkgName,

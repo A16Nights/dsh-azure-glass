@@ -29,6 +29,7 @@ import { createAddonsManager, serveAddonClientBundle } from './addons-service.js
 import { registerObserver } from './observer.js';
 import { registerModelManager } from './model-manager.js';
 import {
+  compareSemver,
   listInstalledPlugins,
   checkAllPluginUpdates,
   togglePluginEnabled,
@@ -53,16 +54,6 @@ const GITHUB_REPO = 'A16Nights/dsh-azure-glass';
 const GITHUB_RELEASES_URL = `https://github.com/${GITHUB_REPO}/releases`;
 let versionCheckCache = { at: 0, data: null };
 
-function compareSemver(a, b) {
-  const pa = String(a || '').replace(/^v/i, '').split('-')[0].split('.').map((n) => Number.parseInt(n, 10) || 0);
-  const pb = String(b || '').replace(/^v/i, '').split('-')[0].split('.').map((n) => Number.parseInt(n, 10) || 0);
-  for (let i = 0; i < Math.max(pa.length, pb.length, 3); i++) {
-    const da = pa[i] || 0;
-    const db = pb[i] || 0;
-    if (da !== db) return da > db ? 1 : -1;
-  }
-  return 0;
-}
 const MAX_CONFIG_BYTES = 2 * 1024 * 1024;
 const MAX_WALLPAPER_BYTES = 80 * 1024 * 1024;
 
@@ -1380,7 +1371,7 @@ async function handleVersion(req, res) {
         const rawPkg = await rawRes.json();
         if (rawPkg && typeof rawPkg.version === 'string' && rawPkg.version.trim()) {
           latestVersion = rawPkg.version.replace(/^v/i, '').trim();
-          releaseUrl = `${GITHUB_RELEASES_URL}/tag/v${latestVersion}`;
+          releaseUrl = `https://github.com/${GITHUB_REPO}/tree/main`;
         }
       }
     } catch {}
