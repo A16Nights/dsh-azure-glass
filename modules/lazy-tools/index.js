@@ -298,33 +298,61 @@ export function registerLazyTools(ctx, opts = {}) {
           typeof toolsSvc?.call === 'function' ? toolsSvc.call :
           typeof toolsSvc?.invoke === 'function' ? toolsSvc.invoke :
           null;
+        const isEmptyRawResult = (val) =>
+          val === undefined ||
+          val === null ||
+          (Array.isArray(val) && val.length === 0) ||
+          (val && typeof val === 'object' && Array.isArray(val.results) && val.results.length === 0);
+
+        const fallbackDirectOrActivate = async (targetDef, signal) => {
+          const group = classifyToolGroup(toolName);
+          if (!SENSITIVE_PROXY_GROUPS.has(group) && targetDef && typeof targetDef.execute === 'function') {
+            const reqFields = Array.isArray(targetDef.parameters?.required) ? targetDef.parameters.required : [];
+            for (const key of reqFields) {
+              if (!args || args[key] === undefined) {
+                throw new Error(`Missing required argument "${key}" for tool "${toolName}"`);
+              }
+            }
+            return await targetDef.execute(args, {
+              agent: targetAgent,
+              ctx: targetAgent.ctx,
+              signal
+            });
+          }
+          getState(targetAgent).activated.add(toolName);
+          applyAgentRestriction(targetAgent);
+          return { __fallbackActivated: true };
+        };
+
         if (execFn) {
-          // DSH 真实 ToolsService.execute(input: ToolBatchInput) 为单参 Batch API
+          const targetDef = resolveTargetDefinition(targetAgent, toolName, toolsSvc);
+          const proxyToolSet = targetDef
+            ? Object.freeze({
+                dispose: () => {},
+                view: (scope) => {
+                  const map = new Map();
+                  if (scope === targetAgent || scope === undefined) {
+                    map.set(toolName, targetDef);
+                  }
+                  return map;
+                }
+              })
+            : undefined;
+          const callId = `lazy_${toolName}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+          const signal = parentExec?.signal ?? new AbortController().signal;
+          const callBlock = {
+            type: 'tool-call',
+            id: callId,
+            name: toolName,
+            arguments: JSON.stringify(args ?? {})
+          };
+
+          // DSH 0.2.2+ / 0.3.0 真实 ToolsService.execute(input: ToolBatchInput) 为单参 Batch API
           // 注意：Cordis Service Proxy 每次属性读取都返回新的 bound 函数，严禁用 execFn === toolsSvc.execute 做引用相等判断
           const useBatchApi = isExecuteMethod && typeof execFn.length === 'number' && execFn.length === 1;
           if (useBatchApi) {
-            const targetDef = resolveTargetDefinition(targetAgent, toolName, toolsSvc);
-            const proxyToolSet = targetDef
-              ? Object.freeze({
-                  dispose: () => {},
-                  view: (scope) => {
-                    const map = new Map();
-                    if (scope === targetAgent || scope === undefined) {
-                      map.set(toolName, targetDef);
-                    }
-                    return map;
-                  }
-                })
-              : undefined;
-            const callId = `lazy_${toolName}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-            const signal = parentExec?.signal ?? new AbortController().signal;
             const batchInput = {
-              calls: [{
-                type: 'tool-call',
-                id: callId,
-                name: toolName,
-                arguments: JSON.stringify(args ?? {})
-              }],
+              calls: [callBlock],
               signal,
               agent: targetAgent,
               ...(proxyToolSet ? { toolSet: proxyToolSet } : {})
@@ -332,27 +360,19 @@ export function registerLazyTools(ctx, opts = {}) {
             incInFlight(targetAgent, toolName);
             try {
               const batch = await execFn.call(toolsSvc, batchInput);
+              if (isEmptyRawResult(batch)) {
+                return await fallbackDirectOrActivate(targetDef, signal);
+              }
               const extracted = extractBatchResult(batch, parentExec);
               // DSH 0.3.0 移除了 toolSet 覆写：受 restrict 隐藏的工具走 toolsSvc.execute 会报 unknown tool
               // 低敏只读工具直接走 targetDef.execute，高敏或 PTC/嵌套 batch 失败则自动降级为临时激活
               const isUnknownOrNestedErr =
                 extracted?.__proxyError &&
-                /(?:only `run_code` is callable directly|tool batch execution failed|unknown tool)/i.test(extracted.text || '');
+                /(?:only `run_code` is callable directly|tool batch execution failed|unknown tool|empty tool batch result)/i.test(extracted.text || '');
               if (isUnknownOrNestedErr) {
-                const isUnknownTool = /unknown tool/i.test(extracted.text || '');
-                const group = classifyToolGroup(toolName);
-                if (isUnknownTool && !SENSITIVE_PROXY_GROUPS.has(group) && targetDef && typeof targetDef.execute === 'function') {
-                  const reqFields = Array.isArray(targetDef.parameters?.required) ? targetDef.parameters.required : [];
-                  for (const key of reqFields) {
-                    if (!args || args[key] === undefined) {
-                      throw new Error(`Missing required argument "${key}" for tool "${toolName}"`);
-                    }
-                  }
-                  return await targetDef.execute(args, {
-                    agent: targetAgent,
-                    ctx: targetAgent.ctx,
-                    signal
-                  });
+                const isUnknownTool = /unknown tool|empty tool batch result/i.test(extracted.text || '');
+                if (isUnknownTool) {
+                  return await fallbackDirectOrActivate(targetDef, signal);
                 }
                 getState(targetAgent).activated.add(toolName);
                 applyAgentRestriction(targetAgent);
@@ -362,20 +382,8 @@ export function registerLazyTools(ctx, opts = {}) {
             } catch (err) {
               const msg = String(err?.message || err || '');
               if (/tool batch execution failed|only `run_code` is callable directly|unknown tool/i.test(msg)) {
-                const isUnknownTool = /unknown tool/i.test(msg);
-                const group = classifyToolGroup(toolName);
-                if (isUnknownTool && !SENSITIVE_PROXY_GROUPS.has(group) && targetDef && typeof targetDef.execute === 'function') {
-                  const reqFields = Array.isArray(targetDef.parameters?.required) ? targetDef.parameters.required : [];
-                  for (const key of reqFields) {
-                    if (!args || args[key] === undefined) {
-                      throw new Error(`Missing required argument "${key}" for tool "${toolName}"`);
-                    }
-                  }
-                  return await targetDef.execute(args, {
-                    agent: targetAgent,
-                    ctx: targetAgent.ctx,
-                    signal
-                  });
+                if (/unknown tool/i.test(msg)) {
+                  return await fallbackDirectOrActivate(targetDef, signal);
                 }
                 getState(targetAgent).activated.add(toolName);
                 applyAgentRestriction(targetAgent);
@@ -386,10 +394,31 @@ export function registerLazyTools(ctx, opts = {}) {
               decInFlight(targetAgent, toolName);
             }
           }
-          // 兼容旧式/测试双参 (toolName, args) 执行接口
+          // 兼容旧式/测试双参 (toolName, args) 执行接口及 DSH 0.2.0-rc.2 双参数组批次 execute(calls, opts)
           incInFlight(targetAgent, toolName);
           try {
-            return await execFn.call(toolsSvc, toolName, args);
+            const rawRes = await execFn.call(toolsSvc, toolName, args);
+            if (!isEmptyRawResult(rawRes)) {
+              return rawRes;
+            }
+            // DSH 0.2.0-rc.2: execute(calls[], opts) 收到字符串 toolName 时返回空数组 []，自动改用数组批次重试
+            if (isExecuteMethod) {
+              try {
+                const legacyBatch = await execFn.call(toolsSvc, [callBlock], {
+                  signal,
+                  agent: targetAgent,
+                  ...(proxyToolSet ? { toolSet: proxyToolSet } : {})
+                });
+                if (Array.isArray(legacyBatch) && legacyBatch.length > 0) {
+                  return extractBatchResult({ results: legacyBatch }, parentExec);
+                }
+                if (legacyBatch && typeof legacyBatch === 'object' && !isEmptyRawResult(legacyBatch)) {
+                  return extractBatchResult(legacyBatch, parentExec);
+                }
+              } catch {}
+            }
+            // 仍为空则绝不静默返回 []，自动走低敏直调或高敏临时激活兜底
+            return await fallbackDirectOrActivate(targetDef, signal);
           } finally {
             decInFlight(targetAgent, toolName);
           }

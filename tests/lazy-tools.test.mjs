@@ -906,3 +906,83 @@ test('DSH 0.3.0 ToolsService（getAll + restrict 禁 run_code + 忽略 toolSet �
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('DSH 0.2.0-rc.2 双参 execute(calls, opts) 收到字符串返回 [] 时自动数组批次重试与兜底降级', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lazy-tools-020-'));
+  try {
+    const allTools = [
+      { ...makeTool('ops_glob', 'Glob files'), execute: async (args) => ({ text: `glob:${args.pattern}` }) },
+      { ...makeTool('ops_bash', 'Run bash'), execute: async (args) => ({ text: `bash:${args.cmd}` }) },
+      { ...makeTool('windows_computer_use_click', 'Desktop click'), execute: async () => ({ text: 'clicked' }) }
+    ];
+    let deniedSet = new Set();
+    const agentRegistered = [];
+
+    const toolsSvc = {
+      schemas() { return allTools; },
+      definitions() { return allTools; },
+      register(def) {
+        agentRegistered.push(def);
+        return () => {};
+      },
+      restrict({ deny = [] }) {
+        deniedSet = new Set(deny);
+        return () => { deniedSet = new Set(); };
+      },
+      // 仿真 DSH 0.2.0-rc.2 双参 execute(calls, opts)：传字符串返回 []，传 [callBlock] 正常执行
+      async execute(calls, opts) {
+        if (!Array.isArray(calls)) return [];
+        const call = calls[0];
+        if (call.name === 'ops_glob') {
+          return [{ result: { isError: false, content: [{ type: 'text', text: `batch-glob:${JSON.parse(call.arguments).pattern}` }] } }];
+        }
+        // 模拟某些 0.2.0 工具即使传数组也返回空数组 -> 触发高敏自动激活兜底，绝不静默返回 []
+        return [];
+      }
+    };
+
+    const agent = {
+      id: 'agent-020',
+      ctx: {
+        tools: toolsSvc,
+        on() { return () => {}; }
+      }
+    };
+    const ctx = {
+      tools: toolsSvc,
+      agents: { list: () => [agent] },
+      get(k) { return this[k]; },
+      inject(_deps, cb) { cb(ctx); return () => {}; },
+      on() { return () => {}; }
+    };
+
+    registerLazyTools(ctx, {
+      storeDir: dir,
+      registerRoute: () => {},
+      withRequestGuard: (_c, h) => h,
+      setCors: () => false,
+      readJsonBody: async () => ({}),
+      sendJson: () => {}
+    });
+
+    const lazyCall = agentRegistered.find((t) => t.name === 'lazy_tool_call');
+    assert.ok(lazyCall);
+
+    // 1. ops_glob 首次双参返回 [] 后自动用 [callBlock] 数组批次重试成功
+    const r1 = await lazyCall.execute({ toolName: 'ops_glob', arguments: { pattern: '*.js' } }, { agent });
+    assert.equal(r1.ok, true);
+    assert.match(r1.text, /batch-glob:\*\.js/);
+
+    // 2. ops_bash 在数组批次也返回 [] 时，自动回退 targetDef.execute 拿到真实输出（绝不静默返回 []）
+    const r2 = await lazyCall.execute({ toolName: 'ops_bash', arguments: { cmd: 'ls' } }, { agent });
+    assert.equal(r2.ok, true);
+    assert.match(r2.text, /bash:ls/);
+
+    // 3. 高敏分组工具在数组批次也返回 [] 时，自动降级为临时激活以保留原生审批
+    const r3 = await lazyCall.execute({ toolName: 'windows_computer_use_click', arguments: {} }, { agent });
+    assert.match(r3.text, /has been activated for next turn/i);
+    assert.ok(!deniedSet.has('windows_computer_use_click'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
