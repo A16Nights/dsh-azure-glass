@@ -12,7 +12,48 @@ const PROTOCOLS = [
 ];
 
 const ALL_EFFORT_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const NON_OFF_EFFORT_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const ADD_EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max', 'minimal', 'off'];
+const DEFAULT_REASONING_PRIORITY = ['medium', 'high', 'low', 'xhigh', 'max', 'minimal'];
+const OFFICIAL_DEFAULT_TIEBREAK = ['high', 'medium', 'low', 'xhigh', 'max', 'minimal'];
 const GEMINI_EFFORT_LEVELS = ['minimal', 'low', 'medium', 'high'];
+
+function pickDefaultReasoningFromRows(models, protocol) {
+  const allowed = protocol === 'google-generative-ai' ? GEMINI_EFFORT_LEVELS : NON_OFF_EFFORT_LEVELS;
+  const officialVotes = new Map();
+  const freq = new Map();
+  for (const m of Array.isArray(models) ? models : []) {
+    if (!m?.reasoningEnabled || !Array.isArray(m.effortRows)) continue;
+    const keys = [];
+    for (const row of m.effortRows) {
+      const lv = String(row?.level || '').toLowerCase();
+      if (!lv || lv === 'off' || !allowed.includes(lv)) continue;
+      keys.push(lv);
+      freq.set(lv, (freq.get(lv) || 0) + 1);
+    }
+    const defLv = String(m?.defaultReasoning || '').trim().toLowerCase();
+    if (defLv && defLv !== 'off' && allowed.includes(defLv) && keys.includes(defLv)) {
+      officialVotes.set(defLv, (officialVotes.get(defLv) || 0) + 1);
+    }
+  }
+  if (officialVotes.size > 0) {
+    let best = '';
+    let bestCount = -1;
+    for (const cand of OFFICIAL_DEFAULT_TIEBREAK) {
+      const c = officialVotes.get(cand) || 0;
+      if (c > bestCount) {
+        bestCount = c;
+        best = cand;
+      }
+    }
+    if (best && bestCount > 0) return best;
+  }
+  if (freq.size === 0) return '';
+  for (const cand of DEFAULT_REASONING_PRIORITY) {
+    if (freq.has(cand)) return cand;
+  }
+  return Array.from(freq.keys())[0] || '';
+}
 
 function slugifyId(name) {
   const s = String(name || '')
@@ -548,6 +589,7 @@ export function createModelManagerComponent(React, API_BASE) {
     const [selectedIds, setSelectedIds] = React.useState(new Set());
     const [manualModelId, setManualModelId] = React.useState('');
     const [confirmDeleteId, setConfirmDeleteId] = React.useState('');
+    const [batchIdentifying, setBatchIdentifying] = React.useState(false);
 
     React.useEffect(() => {
       ensureManagerStyles();
@@ -589,6 +631,7 @@ export function createModelManagerComponent(React, API_BASE) {
         baseURL: '',
         apiKeyEnv: '',
         apiKey: '',
+        reasoning: '',
         hasKey: false,
         models: []
       });
@@ -597,6 +640,9 @@ export function createModelManagerComponent(React, API_BASE) {
     const startEdit = (p) => {
       setError('');
       setCandidates(null);
+      const initReasoning = NON_OFF_EFFORT_LEVELS.includes(String(p.reasoning || '').toLowerCase())
+        ? String(p.reasoning).toLowerCase()
+        : '';
       setEditing({
         isNew: false,
         id: p.id,
@@ -606,6 +652,7 @@ export function createModelManagerComponent(React, API_BASE) {
         baseURL: p.baseURL || '',
         apiKeyEnv: p.apiKeyEnv || `${p.id.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY`,
         apiKey: '',
+        reasoning: initReasoning,
         hasKey: Boolean(p.hasKey),
         models: (p.models || []).map((m) => ({
           id: m.id,
@@ -663,6 +710,7 @@ export function createModelManagerComponent(React, API_BASE) {
       supportsImage: Array.isArray(inf.input) && inf.input.includes('image'),
       reasoningEnabled: Boolean(inf.reasoningEfforts && inf.reasoningEfforts !== false && Object.keys(inf.reasoningEfforts).length > 0),
       effortRows: effortEntriesFromModel(inf),
+      defaultReasoning: inf.defaultReasoning || '',
       autoDetected: true,
       locked: true,
       metaWarning: inf.metaWarning || '',
@@ -685,7 +733,8 @@ export function createModelManagerComponent(React, API_BASE) {
           addedCount++;
         }
       }
-      setEditing({ ...editing, models: merged });
+      const nextReasoning = editing.reasoning || pickDefaultReasoningFromRows(merged, editing.api);
+      setEditing({ ...editing, models: merged, reasoning: nextReasoning });
       setCandidates(null);
       flashToast(`已导入 ${addedCount} 个模型并自动锁定识别信息（可随时点击「手动更改信息」解锁）`);
     };
@@ -708,12 +757,65 @@ export function createModelManagerComponent(React, API_BASE) {
         const json = await res.json();
         const inf = json?.models?.[0];
         if (inf) {
-          setEditing({ ...editing, models: [...editing.models, applyInferredToRow(inf)] });
+          const nextModels = [...editing.models, applyInferredToRow(inf)];
+          const nextReasoning = editing.reasoning || pickDefaultReasoningFromRows(nextModels, editing.api);
+          setEditing({ ...editing, models: nextModels, reasoning: nextReasoning });
           setManualModelId('');
           flashToast(`已自动识别并添加模型 ${id}`);
         }
       } catch (err) {
         setError(err?.message || String(err));
+      }
+    };
+
+    const handleReInferAllEditing = async () => {
+      if (!editing || !Array.isArray(editing.models) || editing.models.length === 0) return;
+      setReInferBusyKey('all:catalog');
+      setError('');
+      try {
+        const ids = editing.models.map((m) => m.id);
+        const res = await fetch(`${API_BASE}/models/infer`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ modelIds: ids, api: editing.api, source: 'catalog' })
+        });
+        const json = await res.json();
+        if (!res.ok || !json?.ok) throw new Error(json?.error || `批量识别失败 (${res.status})`);
+        const infMap = new Map((json.models || []).map((x) => [x.id, x]));
+        const nextModels = editing.models.map((m) => {
+          const inf = infMap.get(m.id);
+          return inf ? applyInferredToRow({ ...inf, name: m.name || inf.name }) : m;
+        });
+        const allowedDef = editing.api === 'google-generative-ai' ? GEMINI_EFFORT_LEVELS : NON_OFF_EFFORT_LEVELS;
+        const nextReasoning = allowedDef.includes(editing.reasoning)
+          ? editing.reasoning
+          : pickDefaultReasoningFromRows(nextModels, editing.api);
+        setEditing({ ...editing, models: nextModels, reasoning: nextReasoning });
+        flashToast(`已用苍蓝模型库一键更新全部 ${nextModels.length} 个模型${nextReasoning ? `（默认推理：${nextReasoning}）` : ''} ✨`);
+      } catch (err) {
+        setError(err?.message || String(err));
+      } finally {
+        setReInferBusyKey('');
+      }
+    };
+
+    const handleReidentifyAllProviders = async () => {
+      setBatchIdentifying(true);
+      setError('');
+      try {
+        const res = await fetch(`${API_BASE}/models/reidentify-all`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}'
+        });
+        const json = await res.json();
+        if (!res.ok || !json?.ok) throw new Error(json?.error || `批量识别失败 (${res.status})`);
+        await loadProviders();
+        flashToast(`已用苍蓝模型库一键识别更新 ${json.updatedProviders || 0} 个供应商共 ${json.updatedModels || 0} 个模型并热生效 ✨`);
+      } catch (err) {
+        setError(err?.message || String(err));
+      } finally {
+        setBatchIdentifying(false);
       }
     };
 
@@ -736,6 +838,7 @@ export function createModelManagerComponent(React, API_BASE) {
         next.reasoningEnabled = hasEfforts;
         next.effortRows = effortEntriesFromModel({ reasoningEfforts: inf.reasoningEfforts });
       }
+      if (inf.defaultReasoning) next.defaultReasoning = inf.defaultReasoning;
       next.autoDetected = true;
       next.locked = true;
       next.metaWarning = inf.metaWarning || '';
@@ -824,6 +927,9 @@ export function createModelManagerComponent(React, API_BASE) {
           baseURL: editing.baseURL.trim(),
           apiKeyEnv: finalEnv,
           apiKey: editing.apiKey.trim(),
+          reasoning: NON_OFF_EFFORT_LEVELS.includes(String(editing.reasoning || '').toLowerCase())
+            ? String(editing.reasoning).toLowerCase()
+            : '',
           models: editing.models.map((m) => ({
             id: m.id,
             name: m.name || m.id,
@@ -874,6 +980,11 @@ export function createModelManagerComponent(React, API_BASE) {
 
     const allowedLevels = editing?.api === 'google-generative-ai' ? GEMINI_EFFORT_LEVELS : ALL_EFFORT_LEVELS;
     const effortOptions = allowedLevels.map((lv) => ({ value: lv, label: lv }));
+    const allowedDefaultReasoningLevels = editing?.api === 'google-generative-ai' ? GEMINI_EFFORT_LEVELS : NON_OFF_EFFORT_LEVELS;
+    const defaultReasoningOptions = [
+      { value: '', label: '不强制（遵循上游默认，不给 off）' },
+      ...allowedDefaultReasoningLevels.map((lv) => ({ value: lv, label: lv }))
+    ];
 
     // --- Render Editor View ---
     if (editing) {
@@ -962,6 +1073,15 @@ export function createModelManagerComponent(React, API_BASE) {
                 placeholder: 'MY_PROVIDER_API_KEY',
                 value: editing.apiKeyEnv,
                 onChange: (e) => setEditing({ ...editing, apiKeyEnv: e.target.value })
+              })
+            ),
+            h('div', { className: 'dsh-ag-mm-field' },
+              h('label', null, '默认推理档位（不含 off）'),
+              h(GlassSelect, {
+                value: allowedDefaultReasoningLevels.includes(editing.reasoning) ? editing.reasoning : '',
+                options: defaultReasoningOptions,
+                disabled: false,
+                onChange: (val) => setEditing({ ...editing, reasoning: val })
               })
             )
           ),
@@ -1058,8 +1178,19 @@ export function createModelManagerComponent(React, API_BASE) {
         ),
 
         // Configured Models List
-        h('div', { style: { marginTop: '14px', fontWeight: 600, fontSize: '14px' } },
-          `已配置模型（${editing.models.length}）`
+        h('div', { className: 'dsh-ag-mm-row', style: { marginTop: '14px' } },
+          h('div', { style: { fontWeight: 600, fontSize: '14px' } },
+            `已配置模型（${editing.models.length}）`
+          ),
+          editing.models.length > 0
+            ? h('button', {
+                type: 'button',
+                className: 'dsh-sg-btn dsh-sg-btn-primary',
+                disabled: Boolean(reInferBusyKey),
+                title: '一次性用苍蓝琉璃最新模型库重新识别当前供应商下全部模型，并自动校准非 off 默认推理档位',
+                onClick: handleReInferAllEditing
+              }, reInferBusyKey === 'all:catalog' ? '⏳ 正在批量识别全部模型...' : '✨ 一键苍蓝识别全部模型')
+            : null
         ),
         editing.models.length === 0
           ? h('div', { className: 'dsh-sg-card', style: { color: '#94a3b8', marginTop: '8px' } },
@@ -1171,18 +1302,11 @@ export function createModelManagerComponent(React, API_BASE) {
                         onToggle: (on) => {
                           const rows = m.effortRows && m.effortRows.length > 0
                             ? m.effortRows
-                            : (editing.api === 'google-generative-ai'
-                                ? [
-                                    { level: 'low', wire: 'low' },
-                                    { level: 'medium', wire: 'medium' },
-                                    { level: 'high', wire: 'high' }
-                                  ]
-                                : [
-                                    { level: 'off', wire: '' },
-                                    { level: 'low', wire: 'low' },
-                                    { level: 'medium', wire: 'medium' },
-                                    { level: 'high', wire: 'high' }
-                                  ]);
+                            : [
+                                { level: 'low', wire: 'low' },
+                                { level: 'medium', wire: 'medium' },
+                                { level: 'high', wire: 'high' }
+                              ];
                           updateModelAt(idx, { reasoningEnabled: on, effortRows: rows });
                         }
                       })
@@ -1237,7 +1361,8 @@ export function createModelManagerComponent(React, API_BASE) {
                       style: { marginTop: '8px' },
                       onClick: () => {
                         const used = new Set((m.effortRows || []).map((x) => x.level));
-                        const nextLv = allowedLevels.find((lv) => !used.has(lv));
+                        const preferredOrder = editing.api === 'google-generative-ai' ? GEMINI_EFFORT_LEVELS : ADD_EFFORT_ORDER;
+                        const nextLv = preferredOrder.find((lv) => allowedLevels.includes(lv) && !used.has(lv));
                         if (!nextLv) return;
                         updateModelAt(idx, {
                           effortRows: [...(m.effortRows || []), { level: nextLv, wire: nextLv === 'off' ? '' : nextLv }]
@@ -1259,6 +1384,15 @@ export function createModelManagerComponent(React, API_BASE) {
           h('span', { className: 'dsh-ag-mm-badge' }, '苍蓝琉璃接管增强')
         ),
         h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+          providers.length > 0
+            ? h('button', {
+                type: 'button',
+                className: 'dsh-sg-btn',
+                disabled: batchIdentifying || loading,
+                title: '一次性用苍蓝琉璃最新模型库识别并更新所有供应商的全部模型参数与默认推理档位，自动保存热生效',
+                onClick: handleReidentifyAllProviders
+              }, batchIdentifying ? '⏳ 正在一键识别全部...' : '✨ 一键苍蓝识别全部模型')
+            : null,
           h('button', { type: 'button', className: 'dsh-sg-btn dsh-sg-btn-primary', onClick: startCreate }, '+ 添加自定义供应商'),
           h('button', { type: 'button', className: 'dsh-sg-btn', onClick: loadProviders }, '↻ 刷新'),
           onSwitchToNative
@@ -1283,6 +1417,9 @@ export function createModelManagerComponent(React, API_BASE) {
                       h('strong', { style: { fontSize: '14px' } }, p.displayName || p.id),
                       h('span', { className: 'dsh-ag-mm-badge' }, p.api),
                       h('span', { className: 'dsh-ag-mm-badge' }, `${(p.models || []).length} 个模型`),
+                      p.reasoning
+                        ? h('span', { className: 'dsh-ag-mm-badge lock' }, `🧠 默认推理: ${p.reasoning}`)
+                        : null,
                       p.hasKey
                         ? h('span', { style: { color: '#34d399', fontSize: '11px', fontWeight: 600 } }, p.maskedKey ? `● 密钥已配置 (${p.maskedKey})` : '● 密钥已配置')
                         : h('span', { style: { color: '#fbbf24', fontSize: '11px', fontWeight: 600 } }, '○ 未配置密钥')

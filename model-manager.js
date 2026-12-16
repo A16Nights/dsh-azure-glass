@@ -52,7 +52,46 @@ const VALID_PROTOCOLS = new Set([
   'google-generative-ai'
 ]);
 const VALID_EFFORT_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const NON_OFF_EFFORT_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const DEFAULT_EFFORT_PRIORITY = ['medium', 'high', 'low', 'xhigh', 'max', 'minimal'];
+const OFFICIAL_DEFAULT_TIEBREAK = ['high', 'medium', 'low', 'xhigh', 'max', 'minimal'];
 const GEMINI_NATIVE_LEVELS = ['minimal', 'low', 'medium', 'high'];
+
+export function pickRecommendedDefaultReasoning(models, protocol = 'openai-completions') {
+  const allowed = protocol === 'google-generative-ai' ? GEMINI_NATIVE_LEVELS : NON_OFF_EFFORT_LEVELS;
+  const officialVotes = new Map();
+  const freq = new Map();
+  for (const m of Array.isArray(models) ? models : []) {
+    const re = m?.reasoningEfforts;
+    if (!re || re === false || typeof re !== 'object') continue;
+    const keys = Object.keys(re).filter((k) => k !== 'off' && allowed.includes(k));
+    if (keys.length === 0) continue;
+    for (const k of keys) {
+      freq.set(k, (freq.get(k) || 0) + 1);
+    }
+    const defLv = String(m?.defaultReasoning || '').trim().toLowerCase();
+    if (defLv && defLv !== 'off' && allowed.includes(defLv) && keys.includes(defLv)) {
+      officialVotes.set(defLv, (officialVotes.get(defLv) || 0) + 1);
+    }
+  }
+  if (officialVotes.size > 0) {
+    let best = '';
+    let bestCount = -1;
+    for (const cand of OFFICIAL_DEFAULT_TIEBREAK) {
+      const c = officialVotes.get(cand) || 0;
+      if (c > bestCount) {
+        bestCount = c;
+        best = cand;
+      }
+    }
+    if (best && bestCount > 0) return best;
+  }
+  if (freq.size === 0) return '';
+  for (const cand of DEFAULT_EFFORT_PRIORITY) {
+    if (freq.has(cand)) return cand;
+  }
+  return Array.from(freq.keys())[0] || '';
+}
 
 function normalizeBaseModelId(rawId) {
   let id = String(rawId || '').trim().toLowerCase();
@@ -200,6 +239,22 @@ function extractUpstreamMeta(raw) {
     else if (typeof raw.supports_reasoning === 'boolean') meta.upstreamReasoning = raw.supports_reasoning;
   }
 
+  // Upstream default reasoning effort (if explicitly provided; never accept off/none as default)
+  const rawDefaultEffort =
+    raw.reasoning?.default_effort ??
+    raw.reasoning?.default ??
+    raw.reasoning?.default_level ??
+    raw.default_reasoning_effort ??
+    raw.defaultReasoningEffort ??
+    raw.default_effort ??
+    raw.default_thinking_level;
+  if (typeof rawDefaultEffort === 'string' && rawDefaultEffort.trim()) {
+    const lv = rawDefaultEffort.trim().toLowerCase();
+    if (NON_OFF_EFFORT_LEVELS.includes(lv)) {
+      meta.defaultReasoning = lv;
+    }
+  }
+
   if (typeof raw.displayName === 'string' && raw.displayName.trim()) meta.displayName = raw.displayName.trim();
   else if (typeof raw.name === 'string' && raw.name.trim()) meta.displayName = raw.name.trim();
 
@@ -240,16 +295,21 @@ export function inferModelCapabilities(modelId, rawMeta = null, protocol = 'open
   let contextWindow = 128000;
   let maxTokens = 16384;
   let reasoningEfforts = false;
+  let defaultReasoning = '';
   let matchedFamily = '';
 
-  // --- 1. OpenAI family (GPT-6 / GPT-5 / o3 / o4 / GPT-4) ---
-  if (/^gpt-6([.-]|$)/.test(clean)) {
+  // --- 1. OpenAI family (GPT-6.3 / 6.2 / 6.1 / GPT-5 / o3 / o4 / GPT-4) ---
+  if (/^gpt-6([.-]|$)|astra-for-law/.test(clean)) {
     supportsImage = true;
     contextWindow = 1000000;
     maxTokens = 128000;
-    if (/gpt-6\.1-terra|gpt-6-sol|gpt-6-luna/.test(clean)) {
+    defaultReasoning = 'medium';
+    if (/gpt-6\.1-terra/.test(clean)) {
       reasoningEfforts = { off: null, low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' };
-      matchedFamily = 'OpenAI GPT-6 (Hybrid Reasoning)';
+      matchedFamily = 'OpenAI GPT-6.1 Terra (Hybrid)';
+    } else if (/gpt-6\.3/.test(clean)) {
+      reasoningEfforts = { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' };
+      matchedFamily = 'OpenAI GPT-6.3 Astra (1M)';
     } else {
       reasoningEfforts = { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' };
       matchedFamily = 'OpenAI GPT-6 / 6.2 (Astra/Sol)';
@@ -258,11 +318,12 @@ export function inferModelCapabilities(modelId, rawMeta = null, protocol = 'open
     supportsImage = true;
     contextWindow = /gpt-5\.[234]|codex/.test(clean) ? 400000 : 272000;
     maxTokens = 128000;
+    defaultReasoning = /gpt-5-pro/.test(clean) ? 'high' : 'medium';
     if (/gpt-5\.[234]|gpt-5-pro|codex/.test(clean)) {
-      reasoningEfforts = { off: null, low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh' };
+      reasoningEfforts = { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh' };
       matchedFamily = 'OpenAI GPT-5.2+ / Codex';
     } else {
-      reasoningEfforts = { off: null, minimal: 'minimal', low: 'low', medium: 'medium', high: 'high' };
+      reasoningEfforts = { minimal: 'minimal', low: 'low', medium: 'medium', high: 'high' };
       matchedFamily = 'OpenAI GPT-5';
     }
   } else if (/^o[34](-|$)/.test(clean)) {
@@ -270,12 +331,14 @@ export function inferModelCapabilities(modelId, rawMeta = null, protocol = 'open
     contextWindow = 200000;
     maxTokens = 100000;
     reasoningEfforts = { low: 'low', medium: 'medium', high: 'high' };
+    defaultReasoning = 'medium';
     matchedFamily = 'OpenAI o3 / o4 Reasoning';
   } else if (/^o1(-|$)/.test(clean)) {
     supportsImage = !/o1-mini/.test(clean);
     contextWindow = /o1-mini/.test(clean) ? 128000 : 200000;
     maxTokens = /o1-mini/.test(clean) ? 65536 : 100000;
     reasoningEfforts = /o1-mini/.test(clean) ? false : { low: 'low', medium: 'medium', high: 'high' };
+    defaultReasoning = /o1-mini/.test(clean) ? '' : 'medium';
     matchedFamily = 'OpenAI o1';
   } else if (/^gpt-4\.1/.test(clean)) {
     supportsImage = true;
@@ -308,12 +371,15 @@ export function inferModelCapabilities(modelId, rawMeta = null, protocol = 'open
     maxTokens = is5x || is46 ? 128000 : is45 || is4x || is37 ? 64000 : 8192;
     if (is5x) {
       reasoningEfforts = { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' };
+      defaultReasoning = 'high';
       matchedFamily = 'Anthropic Claude 5.x / Fable 5.2';
     } else if (is46) {
       reasoningEfforts = { off: null, low: 'low', medium: 'medium', high: 'high', max: 'max' };
+      defaultReasoning = 'high';
       matchedFamily = 'Anthropic Claude 4.6 (Adaptive Thinking)';
     } else if (is45 || is4x || is37) {
       reasoningEfforts = { off: null, low: 'low', medium: 'medium', high: 'high' };
+      defaultReasoning = 'high';
       matchedFamily = 'Anthropic Claude 3.7 / 4.x (Extended Thinking)';
     } else {
       reasoningEfforts = false;
@@ -326,6 +392,7 @@ export function inferModelCapabilities(modelId, rawMeta = null, protocol = 'open
     contextWindow = 1048576;
     maxTokens = 65536;
     if (/gemini-4/.test(clean)) {
+      defaultReasoning = 'high';
       if (/neon|hydrogen/.test(clean)) {
         reasoningEfforts = { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh' };
         matchedFamily = 'Google Gemini 4 Neon / Hydrogen';
@@ -335,8 +402,10 @@ export function inferModelCapabilities(modelId, rawMeta = null, protocol = 'open
       }
     } else if (/gemini-3\.8/.test(clean)) {
       reasoningEfforts = { low: 'low', medium: 'medium', high: 'high' };
+      defaultReasoning = 'high';
       matchedFamily = 'Google Gemini 3.8';
     } else if (/gemini-3/.test(clean)) {
+      defaultReasoning = 'high';
       if (/flash/.test(clean)) {
         reasoningEfforts = { minimal: 'minimal', low: 'low', medium: 'medium', high: 'high' };
         matchedFamily = 'Google Gemini 3 Flash';
@@ -347,20 +416,23 @@ export function inferModelCapabilities(modelId, rawMeta = null, protocol = 'open
     } else if (/gemini-2\.5/.test(clean)) {
       if (/flash/.test(clean)) {
         reasoningEfforts = { off: null, low: 'low', medium: 'medium', high: 'high' };
+        defaultReasoning = 'medium';
         matchedFamily = 'Google Gemini 2.5 Flash';
       } else {
         reasoningEfforts = { low: 'low', medium: 'medium', high: 'high' };
+        defaultReasoning = 'high';
         matchedFamily = 'Google Gemini 2.5 Pro';
       }
     } else if (/thinking/.test(clean)) {
       reasoningEfforts = { low: 'low', medium: 'medium', high: 'high' };
+      defaultReasoning = 'high';
       matchedFamily = 'Google Gemini Thinking';
     } else {
       reasoningEfforts = false;
       matchedFamily = 'Google Gemini 2.0 / Legacy';
     }
   }
-  // --- 4. DeepSeek family (V4.1 / V4 / R1 / V3.2 / Chat) ---
+  // --- 4. DeepSeek family (V4.1 Flash 1214 / V4.1 / V4 / R1 / V3.2 / Chat) ---
   else if (/deepseek/.test(clean)) {
     const isV4 = /v4([.-]|$)|deepseek-flash/.test(clean);
     supportsImage = isV4 || /vl|vision|omni/.test(clean);
@@ -368,12 +440,15 @@ export function inferModelCapabilities(modelId, rawMeta = null, protocol = 'open
     maxTokens = isV4 ? 128000 : /reasoner|r1|v3\.[12]/.test(clean) ? 65536 : 8192;
     if (isV4) {
       reasoningEfforts = { off: null, low: 'low', high: 'high', max: 'max' };
-      matchedFamily = 'DeepSeek V4.1 / V4 (1M)';
+      defaultReasoning = 'high';
+      matchedFamily = /1214/.test(clean) ? 'DeepSeek V4.1 Flash 1214 (1M)' : 'DeepSeek V4.1 / V4 (1M)';
     } else if (/reasoner|r1/.test(clean)) {
       reasoningEfforts = { low: 'low', medium: 'medium', high: 'high' };
+      defaultReasoning = 'high';
       matchedFamily = 'DeepSeek R1 / Reasoner';
     } else if (/v3\.[12]|thinking/.test(clean)) {
       reasoningEfforts = { off: null, low: 'low', medium: 'medium', high: 'high' };
+      defaultReasoning = 'high';
       matchedFamily = 'DeepSeek V3.1+ / Hybrid Thinking';
     } else {
       reasoningEfforts = false;
@@ -383,17 +458,25 @@ export function inferModelCapabilities(modelId, rawMeta = null, protocol = 'open
   // --- 5. Qwen / QwQ / QVQ / Qoder aliases ---
   else if (/qwen|qwq|qvq|^qmodel|^qfmodel/.test(clean)) {
     const isNext1M = /qwen-?3\.[89]|qwen-?4([.-]|$)|^qmodel|^qfmodel/.test(clean);
+    const isQwen4Hybrid = /qwen-?4.*(?:35b|a3b)/.test(clean);
     supportsImage = /vl|omni|qvq|qwen-?3\.[56789]|qwen-?4|^qmodel|^qfmodel|vision/.test(clean);
     contextWindow = isNext1M ? 1000000 : 131072;
     maxTokens = isNext1M ? 65536 : /qwen3|qwq|qvq/.test(clean) ? 32768 : 8192;
-    if (isNext1M) {
-      reasoningEfforts = { off: null, low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh' };
-      matchedFamily = 'Qwen 3.8 / 4 (1M)';
+    if (isQwen4Hybrid) {
+      reasoningEfforts = { off: null, low: 'low', high: 'high', xhigh: 'xhigh' };
+      defaultReasoning = 'high';
+      matchedFamily = 'Qwen4 35B A3B (Hybrid 1M)';
+    } else if (isNext1M) {
+      reasoningEfforts = { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh' };
+      defaultReasoning = 'high';
+      matchedFamily = 'Qwen 3.8 / 4 Max (1M)';
     } else if (/qwq|qvq|thinking/.test(clean)) {
       reasoningEfforts = { low: 'low', medium: 'medium', high: 'high' };
+      defaultReasoning = 'high';
       matchedFamily = 'Qwen QwQ / Thinking';
     } else if (/qwen-?3/.test(clean) && !/instruct/.test(clean)) {
       reasoningEfforts = { off: null, low: 'low', medium: 'medium', high: 'high' };
+      defaultReasoning = 'high';
       matchedFamily = 'Qwen 3 (Hybrid Thinking)';
     } else {
       reasoningEfforts = false;
@@ -408,9 +491,11 @@ export function inferModelCapabilities(modelId, rawMeta = null, protocol = 'open
     maxTokens = isGlm5 ? 128000 : /glm-?4\.[567]/.test(clean) ? 65536 : 16384;
     if (isGlm5) {
       reasoningEfforts = { low: 'low', high: 'high', max: 'max' };
-      matchedFamily = 'Zhipu GLM-5.3 / 5.4 (1M)';
+      defaultReasoning = 'high';
+      matchedFamily = /quasar/.test(clean) ? 'Quasar 1.2 (GLM-5.3 Based)' : 'Zhipu GLM-5.3 / 5.4 (1M)';
     } else if (/glm-?4\.[567]|z1|thinking/.test(clean)) {
-      reasoningEfforts = { off: null, low: 'low', medium: 'medium', high: 'high' };
+      reasoningEfforts = { low: 'low', medium: 'medium', high: 'high' };
+      defaultReasoning = 'high';
       matchedFamily = 'Zhipu GLM-4.5+';
     } else {
       reasoningEfforts = false;
@@ -425,39 +510,128 @@ export function inferModelCapabilities(modelId, rawMeta = null, protocol = 'open
     maxTokens = isK3 || /k2|k1\.5/.test(clean) ? 65536 : 16384;
     if (isK3) {
       reasoningEfforts = { low: 'low', high: 'high', max: 'max' };
+      defaultReasoning = 'high';
       matchedFamily = 'Kimi K3.1 / K3 (1M)';
     } else if (/k2\.5|thinking|k1\.5/.test(clean)) {
-      reasoningEfforts = { off: null, low: 'low', medium: 'medium', high: 'high' };
+      reasoningEfforts = { low: 'low', medium: 'medium', high: 'high' };
+      defaultReasoning = 'high';
       matchedFamily = 'Kimi K2.5 / Thinking';
     } else {
       reasoningEfforts = false;
       matchedFamily = 'Moonshot / Kimi';
     }
   }
-  // --- 8. MiniMax family ---
+  // --- 8. MiniMax family (M4 / M3.1 / M3 / M2 / M1) ---
   else if (/minimax/.test(clean)) {
+    const isM4 = /m4([.-]|$)/.test(clean);
     const isM3 = /m3([.-]|$)/.test(clean);
-    supportsImage = isM3 || /vl|vision|m2\.5|m2\.7/.test(clean);
-    contextWindow = isM3 ? 1000000 : /m1|m2/.test(clean) ? 204800 : 131072;
-    maxTokens = isM3 ? 128000 : 65536;
-    if (isM3) {
+    supportsImage = isM4 || isM3 || /vl|vision|m2\.5|m2\.7/.test(clean);
+    contextWindow = isM4 || isM3 ? 1000000 : /m1|m2/.test(clean) ? 204800 : 131072;
+    maxTokens = isM4 || isM3 ? 128000 : 65536;
+    if (isM4) {
       reasoningEfforts = { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' };
+      defaultReasoning = 'high';
+      matchedFamily = 'MiniMax-M4 (1M)';
+    } else if (isM3) {
+      reasoningEfforts = { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' };
+      defaultReasoning = 'high';
       matchedFamily = 'MiniMax M3.1 / M3 (1M)';
     } else if (/m1|m2|thinking|reason/.test(clean)) {
-      reasoningEfforts = { off: null, low: 'low', medium: 'medium', high: 'high' };
+      reasoningEfforts = { low: 'low', medium: 'medium', high: 'high' };
+      defaultReasoning = 'high';
       matchedFamily = 'MiniMax M1 / M2';
     } else {
       reasoningEfforts = false;
       matchedFamily = 'MiniMax';
     }
   }
-  // --- 9. Hunyuan / Step / MiMo / Doubao / SenseNova / Nemotron / Spark / Pangu / Grok / Specials ---
+  // --- 9. Meta Muse / Microsoft MAI / Mistral / InclusionAI Ling / Baidu ERNIE / New 2026-12 Models ---
+  else if (/muse-(?:ember|spark|wonder)/.test(clean)) {
+    supportsImage = true;
+    contextWindow = 1000000;
+    maxTokens = 128000;
+    reasoningEfforts = /spark/.test(clean)
+      ? { high: 'high', xhigh: 'xhigh' }
+      : { high: 'high', xhigh: 'xhigh', max: 'max' };
+    defaultReasoning = 'high';
+    matchedFamily = /ember/.test(clean) ? 'Meta Muse Ember 1.1 (1M)' : 'Meta Muse Wonder / Spark';
+  } else if (/mai-code/.test(clean)) {
+    supportsImage = false;
+    contextWindow = 256000;
+    maxTokens = 65536;
+    reasoningEfforts = { low: 'low', medium: 'medium', high: 'high', max: 'max' };
+    defaultReasoning = 'high';
+    matchedFamily = 'Microsoft MAI Code 2.1';
+  } else if (/mistral|pixtral|codestral/.test(clean)) {
+    const isLarge4 = /mistral-large-4/.test(clean);
+    supportsImage = isLarge4 || /pixtral|vision|multimodal/.test(clean);
+    contextWindow = isLarge4 ? 256000 : 128000;
+    maxTokens = isLarge4 ? 65536 : 32768;
+    reasoningEfforts = isLarge4 ? { medium: 'medium', high: 'high' } : false;
+    defaultReasoning = isLarge4 ? 'high' : '';
+    matchedFamily = isLarge4 ? 'Mistral Large 4' : 'Mistral';
+  } else if (/ling-?3|lingsante/.test(clean)) {
+    supportsImage = /vl|vision|omni/.test(clean);
+    contextWindow = 256000;
+    maxTokens = 65536;
+    reasoningEfforts = { low: 'low', medium: 'medium', high: 'high' };
+    matchedFamily = 'InclusionAI Ling 3.2';
+  } else if (/ernie-?5/.test(clean)) {
+    supportsImage = true;
+    contextWindow = 256000;
+    maxTokens = 65536;
+    reasoningEfforts = { low: 'low', medium: 'medium', high: 'high' };
+    matchedFamily = 'Baidu ERNIE 5.5';
+  } else if (/amazon-ergo|nova-?2/.test(clean)) {
+    supportsImage = true;
+    contextWindow = 256000;
+    maxTokens = 65536;
+    reasoningEfforts = { low: 'low', medium: 'medium', high: 'high' };
+    matchedFamily = 'Amazon Ergo / Nova';
+  } else if (/inkling-?2/.test(clean)) {
+    supportsImage = true;
+    contextWindow = 256000;
+    maxTokens = 65536;
+    reasoningEfforts = { low: 'low', medium: 'medium', high: 'high' };
+    matchedFamily = 'Thinking Machines Inkling 2';
+  } else if (/reflection-beam|beam-2/.test(clean)) {
+    supportsImage = false;
+    contextWindow = 256000;
+    maxTokens = 65536;
+    reasoningEfforts = { low: 'low', medium: 'medium', high: 'high' };
+    matchedFamily = 'Reflection Beam 2.0';
+  } else if (/nex-n3/.test(clean)) {
+    supportsImage = false;
+    contextWindow = 256000;
+    maxTokens = 65536;
+    reasoningEfforts = { low: 'low', medium: 'medium', high: 'high', max: 'max' };
+    matchedFamily = 'Nex N3-Flash';
+  } else if (/solar-mini-4|solar-pro/.test(clean)) {
+    supportsImage = false;
+    contextWindow = 131072;
+    maxTokens = 32768;
+    reasoningEfforts = false;
+    matchedFamily = 'Upstage Solar 4.5';
+  } else if (/minicpm5|minicpm-?v/.test(clean)) {
+    supportsImage = true;
+    contextWindow = 131072;
+    maxTokens = 32768;
+    reasoningEfforts = false;
+    matchedFamily = 'OpenBMB MiniCPM5';
+  } else if (/nanbeige|lfm3|joyai/.test(clean)) {
+    supportsImage = /vl|vision|joyai/.test(clean);
+    contextWindow = 131072;
+    maxTokens = 32768;
+    reasoningEfforts = false;
+    matchedFamily = /joyai/.test(clean) ? 'JoyAI-VL' : /lfm3/.test(clean) ? 'Liquid LFM3' : 'Nanbeige 4.3';
+  }
+  // --- 10. Hunyuan / Step / MiMo / Doubao / SenseNova / Nemotron / Spark / Pangu / Grok / Specials ---
   else if (/hy4|hunyuan-?4/.test(clean)) {
     supportsImage = true;
-    contextWindow = /preview/.test(clean) ? 1000000 : 960000;
+    contextWindow = /preview|flash/.test(clean) ? 1000000 : 960000;
     maxTokens = 64000;
     reasoningEfforts = { high: 'high' };
-    matchedFamily = 'Tencent Hy4';
+    matchedFamily = /flash/.test(clean) ? 'Tencent Hy4 Flash' : 'Tencent Hy4';
   } else if (/step-?5/.test(clean)) {
     supportsImage = true;
     contextWindow = 1000000;
@@ -468,31 +642,31 @@ export function inferModelCapabilities(modelId, rawMeta = null, protocol = 'open
     supportsImage = /v2\.6|vl|vision/.test(clean);
     contextWindow = /pro/.test(clean) ? 1000000 : 200000;
     maxTokens = /pro/.test(clean) ? 128000 : 32768;
-    reasoningEfforts = { off: null, low: 'low', medium: 'medium', high: 'high' };
+    reasoningEfforts = { low: 'low', medium: 'medium', high: 'high' };
     matchedFamily = 'Xiaomi MiMo v2.6';
   } else if (/sensenova/.test(clean)) {
     supportsImage = true;
     contextWindow = 256000;
     maxTokens = 64000;
-    reasoningEfforts = { off: null, high: 'high' };
+    reasoningEfforts = { high: 'high' };
     matchedFamily = 'SenseNova 6.8';
   } else if (/nemotron/.test(clean)) {
     supportsImage = /vl|vision/.test(clean);
     contextWindow = 262144;
     maxTokens = 32768;
-    reasoningEfforts = { off: null, low: 'low', medium: 'medium', high: 'high' };
+    reasoningEfforts = { low: 'low', medium: 'medium', high: 'high' };
     matchedFamily = 'NVIDIA Nemotron 3.5';
   } else if (/openpangu|pangu/.test(clean)) {
     supportsImage = /vl|vision/.test(clean);
     contextWindow = 131072;
     maxTokens = 32768;
-    reasoningEfforts = { off: null, high: 'high' };
+    reasoningEfforts = { high: 'high' };
     matchedFamily = 'Huawei OpenPangu 2.1';
   } else if (/spark-?x/.test(clean)) {
     supportsImage = /x2|vl|vision/.test(clean);
     contextWindow = 131072;
     maxTokens = 32768;
-    reasoningEfforts = { off: null, low: 'low', medium: 'medium', high: 'high' };
+    reasoningEfforts = { low: 'low', medium: 'medium', high: 'high' };
     matchedFamily = 'iFlytek Spark X';
   } else if (/space-bunny/.test(clean)) {
     supportsImage = true;
@@ -513,9 +687,11 @@ export function inferModelCapabilities(modelId, rawMeta = null, protocol = 'open
     maxTokens = is47 ? 128000 : 32768;
     if (is47) {
       reasoningEfforts = { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh' };
+      defaultReasoning = 'high';
       matchedFamily = 'xAI Grok 4.7 (500K)';
     } else if (/grok-3-mini|grok-4|reason|think/.test(clean)) {
       reasoningEfforts = { low: 'low', medium: 'medium', high: 'high' };
+      defaultReasoning = 'high';
       matchedFamily = 'xAI Grok Reasoning';
     } else {
       reasoningEfforts = false;
@@ -532,13 +708,14 @@ export function inferModelCapabilities(modelId, rawMeta = null, protocol = 'open
       matchedFamily = 'Doubao Seedream (Image Gen)';
     } else if (/seed-?2|seed-?1\.6|thinking|1\.6|2\.0|2\.1/.test(clean)) {
       reasoningEfforts = { low: 'low', high: 'high' };
+      defaultReasoning = 'high';
       matchedFamily = isSeed21Pro ? 'Doubao Seed 2.1 Pro (1M)' : 'Doubao Seed Thinking';
     } else {
       reasoningEfforts = false;
       matchedFamily = 'Doubao';
     }
   }
-  // --- 10. Meta Llama / Generic ---
+  // --- 11. Meta Llama / Generic ---
   else if (/llama-4|maverick|scout/.test(clean)) {
     supportsImage = true;
     contextWindow = 1048576;
@@ -549,7 +726,7 @@ export function inferModelCapabilities(modelId, rawMeta = null, protocol = 'open
     // Generic heuristic fallback for unknown / relay-specific models
     supportsImage = /(?:^|[-_/])(vl|vision|omni|multimodal|4o|pixtral|llava)(?:[-_/]|$)/i.test(lower);
     if (/(thinking|reasoner|reasoning|\br1\b|\bqwq\b|\bo1\b|\bo3\b|\bo4\b)/i.test(lower) || /:thinking/i.test(tail)) {
-      reasoningEfforts = { off: null, low: 'low', medium: 'medium', high: 'high' };
+      reasoningEfforts = { low: 'low', medium: 'medium', high: 'high' };
       matchedFamily = '通用思考模型特征匹配';
     } else {
       matchedFamily = '通用模型默认推断';
@@ -563,12 +740,23 @@ export function inferModelCapabilities(modelId, rawMeta = null, protocol = 'open
   if (up.upstreamEfforts) {
     reasoningEfforts = up.upstreamEfforts;
   } else if (up.upstreamReasoning === true && !reasoningEfforts) {
-    reasoningEfforts = { off: null, low: 'low', medium: 'medium', high: 'high' };
+    // 上游未明确提供 off 时绝不自动添加 off
+    reasoningEfforts = { low: 'low', medium: 'medium', high: 'high' };
   } else if (up.upstreamReasoning === false) {
     reasoningEfforts = false;
   }
 
   const finalEfforts = adaptEffortsForProtocol(reasoningEfforts, protocol);
+  const allowedDef = protocol === 'google-generative-ai' ? GEMINI_NATIVE_LEVELS : NON_OFF_EFFORT_LEVELS;
+  const effortKeys = finalEfforts && typeof finalEfforts === 'object' ? Object.keys(finalEfforts) : [];
+  let finalDefaultReasoning = '';
+  for (const cand of [up.defaultReasoning, defaultReasoning]) {
+    const lv = String(cand || '').trim().toLowerCase();
+    if (lv && lv !== 'off' && allowedDef.includes(lv) && effortKeys.includes(lv)) {
+      finalDefaultReasoning = lv;
+      break;
+    }
+  }
   const input = supportsImage ? ['text', 'image'] : ['text'];
   const hasUpCw = Boolean(up.contextWindow && up.contextWindow >= 1024);
   const hasUpImg = typeof up.supportsImage === 'boolean';
@@ -607,6 +795,7 @@ export function inferModelCapabilities(modelId, rawMeta = null, protocol = 'open
     maxTokens,
     input,
     reasoningEfforts: finalEfforts,
+    defaultReasoning: finalDefaultReasoning,
     autoDetected: true,
     confidence,
     metaStatus,
@@ -640,7 +829,8 @@ export function inferUpstreamOnlyCapabilities(modelId, rawMeta = null, protocol 
   if (up.upstreamEfforts) {
     reasoningEfforts = adaptEffortsForProtocol(up.upstreamEfforts, protocol);
   } else if (up.upstreamReasoning === true) {
-    reasoningEfforts = adaptEffortsForProtocol({ off: null, low: 'low', medium: 'medium', high: 'high' }, protocol);
+    // 上游仅返回 reasoning: true 未提供 off 时绝不添加 off
+    reasoningEfforts = adaptEffortsForProtocol({ low: 'low', medium: 'medium', high: 'high' }, protocol);
   } else if (up.upstreamReasoning === false) {
     reasoningEfforts = false;
   }
@@ -653,6 +843,13 @@ export function inferUpstreamOnlyCapabilities(modelId, rawMeta = null, protocol 
     maxTokens: hasUpMt ? up.maxTokens : undefined,
     input: hasUpImg ? (up.supportsImage ? ['text', 'image'] : ['text']) : undefined,
     reasoningEfforts,
+    defaultReasoning:
+      up.defaultReasoning &&
+      reasoningEfforts &&
+      typeof reasoningEfforts === 'object' &&
+      Object.prototype.hasOwnProperty.call(reasoningEfforts, up.defaultReasoning)
+        ? up.defaultReasoning
+        : '',
     autoDetected: true,
     matchedModel: '',
     upstreamFields,
@@ -923,16 +1120,27 @@ function sanitizeProviderForSave(input) {
     models.push(cleanModel);
   }
 
+  const allowedDefaultLevels = api === 'google-generative-ai' ? GEMINI_NATIVE_LEVELS : NON_OFF_EFFORT_LEVELS;
+  const rawReasoning = typeof input?.reasoning === 'string' ? input.reasoning.trim().toLowerCase() : '';
+  // 默认推理档位绝不给 off（仅允许有效的非 off 思考档位）
+  const defaultReasoning = allowedDefaultLevels.includes(rawReasoning) ? rawReasoning : '';
+
+  const providerConfig = {
+    displayName,
+    apiKeyEnv,
+    api,
+    baseURL,
+    models
+  };
+  if (defaultReasoning) {
+    providerConfig.reasoning = defaultReasoning;
+  }
+
   return {
     id: rawId,
     apiKeyEnv,
-    providerConfig: {
-      displayName,
-      apiKeyEnv,
-      api,
-      baseURL,
-      models
-    }
+    clearReasoning: !defaultReasoning,
+    providerConfig
   };
 }
 
@@ -1013,6 +1221,7 @@ export function registerModelManager(ctx, { registerRoute, withRequestGuard, set
             api: cfg.api || 'openai-completions',
             baseURL: cfg.baseURL || '',
             apiKeyEnv: cfg.apiKeyEnv || '',
+            reasoning: NON_OFF_EFFORT_LEVELS.includes(String(cfg.reasoning || '').toLowerCase()) ? String(cfg.reasoning).toLowerCase() : '',
             hasKey: credInfo.configured,
             maskedKey: credInfo.masked || '',
             models
@@ -1124,7 +1333,7 @@ async function resolveSameOriginProviderApiKey(ctx, apiKeyEnv, baseURL) {
       if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
       try {
         const body = await readJsonBody(req, 2 * 1024 * 1024);
-        const { id, apiKeyEnv, providerConfig } = sanitizeProviderForSave(body);
+        const { id, apiKeyEnv, clearReasoning, providerConfig } = sanitizeProviderForSave(body);
         const newApiKey = String(body?.apiKey || '').trim();
 
         // 1. Save API key into official credentials store if user entered a new key
@@ -1146,7 +1355,10 @@ async function resolveSameOriginProviderApiKey(ctx, apiKeyEnv, baseURL) {
         const mergedProvider =
           existing && typeof existing === 'object'
             ? { ...existing, ...providerConfig }
-            : providerConfig;
+            : { ...providerConfig };
+        if (clearReasoning && Object.prototype.hasOwnProperty.call(mergedProvider, 'reasoning')) {
+          delete mergedProvider.reasoning;
+        }
 
         await settings.mutate(
           LLM_PI_AI_NS,
@@ -1204,6 +1416,89 @@ async function resolveSameOriginProviderApiKey(ctx, apiKeyEnv, baseURL) {
           writeModelLocks(allLocks);
         }
         sendJson(res, 200, { ok: true, id });
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: err?.message || String(err) });
+      }
+    })
+  });
+
+  // POST /api/azure-glass/models/reidentify-all
+  // 一键用苍蓝最新模型库重新识别全部自定义供应商下的所有模型并热生效
+  registerRoute({
+    kind: 'exact',
+    path: '/api/azure-glass/models/reidentify-all',
+    handler: withRequestGuard(ctx, async (req, res) => {
+      if (setCors(req, res)) return;
+      if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
+      try {
+        const settings = getSettingsService(ctx);
+        if (!settings || typeof settings.mutate !== 'function') {
+          throw new Error('当前宿主未挂载 settings 写入服务');
+        }
+        const { revision, providers } = await readLlmPiAiSection(ctx);
+        const allLocks = readModelLocks();
+        const ops = [];
+        let updatedProviders = 0;
+        let updatedModels = 0;
+
+        for (const [id, cfg] of Object.entries(providers || {})) {
+          if (!cfg || typeof cfg !== 'object' || !Array.isArray(cfg.models) || cfg.models.length === 0) continue;
+          const protocol = VALID_PROTOCOLS.has(cfg.api) ? cfg.api : 'openai-completions';
+          const nextModels = [];
+          const inferredForDefault = [];
+          const nextPLocks = {};
+
+          for (const m of cfg.models) {
+            const mid = String(m?.id || '').trim();
+            if (!mid) continue;
+            const inf = inferModelCapabilities(mid, null, protocol);
+            const cleanModel = {
+              id: mid,
+              name: String(m?.name || inf.name || mid).trim() || mid,
+              contextWindow: Math.max(1024, parsePositiveInt(inf.contextWindow) || 128000),
+              maxTokens: Math.max(256, parsePositiveInt(inf.maxTokens) || 16384),
+              input: Array.isArray(inf.input) && inf.input.includes('image') ? ['text', 'image'] : ['text']
+            };
+            if (inf.reasoningEfforts && inf.reasoningEfforts !== false) {
+              cleanModel.reasoningEfforts = inf.reasoningEfforts;
+            } else {
+              cleanModel.reasoningEfforts = false;
+            }
+            nextModels.push(cleanModel);
+            inferredForDefault.push({
+              reasoningEfforts: cleanModel.reasoningEfforts,
+              defaultReasoning: inf.defaultReasoning || ''
+            });
+            nextPLocks[mid] = {
+              locked: true,
+              autoDetected: true,
+              detectedReason: typeof inf.detectedReason === 'string' ? inf.detectedReason.slice(0, 120) : '苍蓝模型库识别'
+            };
+            updatedModels += 1;
+          }
+
+          const mergedProvider = { ...cfg, models: nextModels };
+          const allowedDefaultLevels = protocol === 'google-generative-ai' ? GEMINI_NATIVE_LEVELS : NON_OFF_EFFORT_LEVELS;
+          const curReasoning = String(cfg.reasoning || '').trim().toLowerCase();
+          if (allowedDefaultLevels.includes(curReasoning)) {
+            mergedProvider.reasoning = curReasoning;
+          } else {
+            const rec = pickRecommendedDefaultReasoning(inferredForDefault, protocol);
+            if (rec) mergedProvider.reasoning = rec;
+            else delete mergedProvider.reasoning;
+          }
+
+          ops.push({ op: 'set', path: ['providers', id], value: mergedProvider });
+          allLocks[id] = nextPLocks;
+          updatedProviders += 1;
+        }
+
+        if (ops.length > 0) {
+          await settings.mutate(LLM_PI_AI_NS, ops, revision);
+          writeModelLocks(allLocks);
+        }
+
+        sendJson(res, 200, { ok: true, updatedProviders, updatedModels });
       } catch (err) {
         sendJson(res, 400, { ok: false, error: err?.message || String(err) });
       }

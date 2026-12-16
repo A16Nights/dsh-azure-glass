@@ -21,7 +21,7 @@ window.__ModuleLoader__.load({
     const jsxs = jsxRuntime.jsxs;
 
     const NS = 'dsh-azure-glass';
-    const PLUGIN_VERSION = '0.2.13';
+    const PLUGIN_VERSION = '0.2.14';
     const SECTION_SLOT = 'settings.section';
     const STYLE_ID = 'dsh-azure-glass-style';
     const CACHE_KEY = 'dsh_azure_glass_config_v3';
@@ -8344,10 +8344,11 @@ window.__ModuleLoader__.load({
       const [themeOpen, setThemeOpen] = React.useState(false);
       const [themeSlotName, setThemeSlotName] = React.useState('');
       const [pluginVer, setPluginVer] = React.useState(PLUGIN_VERSION);
-      const [verToast, setVerToast] = React.useState('');
-      const [verReleaseUrl, setVerReleaseUrl] = React.useState('');
+      const [verHasUpdate, setVerHasUpdate] = React.useState(false);
+      const [verLatest, setVerLatest] = React.useState('');
       const [dshMode, setDshMode] = React.useState(() => detectTheme());
-      const verToastTimerRef = React.useRef(null);
+      const updPopoverRef = React.useRef(null);
+      const updPopoverPromiseRef = React.useRef(null);
       const islandSnap = React.useSyncExternalStore(
         composerIslandStore.subscribe,
         composerIslandStore.getSnapshot,
@@ -8405,11 +8406,38 @@ window.__ModuleLoader__.load({
         const obs = new MutationObserver(() => setDshMode(detectTheme()));
         if (document.body) obs.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme', 'data-theme'] });
         let alive = true;
+        const ensureUpdPopover = () => {
+          if (updPopoverRef.current) return Promise.resolve(updPopoverRef.current);
+          if (!updPopoverPromiseRef.current) {
+            updPopoverPromiseRef.current = import(`${API_BASE}/update-popover-ui.js?v=${encodeURIComponent(PLUGIN_VERSION)}`)
+              .then((mod) => {
+                if (!alive || !mod || typeof mod.createUpdatePopoverController !== 'function') return null;
+                const ctrl = mod.createUpdatePopoverController({
+                  apiBase: API_BASE,
+                  initialVersion: PLUGIN_VERSION,
+                  onVersionChange: ({ currentVersion, latestVersion, hasUpdate }) => {
+                    if (!alive) return;
+                    if (currentVersion) setPluginVer(currentVersion);
+                    setVerLatest(latestVersion || '');
+                    setVerHasUpdate(Boolean(hasUpdate));
+                  }
+                });
+                updPopoverRef.current = ctrl;
+                ctrl.init();
+                return ctrl;
+              })
+              .catch(() => null);
+          }
+          return updPopoverPromiseRef.current;
+        };
+        ensureUpdPopover();
         fetch(`${API_BASE}/version`, { cache: 'no-store' })
           .then((r) => (r.ok ? r.json() : null))
           .then((d) => {
             if (alive && d?.ok && typeof d.currentVersion === 'string' && d.currentVersion.trim()) {
-              setPluginVer(d.currentVersion.trim());
+              const cv = d.currentVersion.trim();
+              setPluginVer(cv);
+              updPopoverRef.current?.setCurrentVersion?.(cv);
             }
           })
           .catch(() => {});
@@ -8417,44 +8445,23 @@ window.__ModuleLoader__.load({
           alive = false;
           dshThemeListeners.delete(onMode);
           obs.disconnect();
-          if (verToastTimerRef.current) clearTimeout(verToastTimerRef.current);
+          try { updPopoverRef.current?.dispose?.(); } catch {}
+          updPopoverRef.current = null;
+          updPopoverPromiseRef.current = null;
         };
       }, []);
 
-      const showVerToast = (msg, url = '', ms = 3600) => {
-        setVerToast(msg);
-        setVerReleaseUrl(url || '');
-        if (verToastTimerRef.current) clearTimeout(verToastTimerRef.current);
-        verToastTimerRef.current = setTimeout(() => {
-          setVerToast('');
-          setVerReleaseUrl('');
-        }, ms);
-      };
-
-      const onClickVersionBtn = async () => {
-        let cur = pluginVer || PLUGIN_VERSION;
-        showVerToast(`正在检查 GitHub 更新（当前 v${cur}）...`, '', 6000);
+      const onClickVersionBtn = async (ev) => {
+        ev?.stopPropagation?.();
+        const anchor = ev?.currentTarget || null;
+        if (updPopoverRef.current) {
+          updPopoverRef.current.toggle(anchor);
+          return;
+        }
         try {
-          const r = await fetch(`${API_BASE}/version?check=1&force=1`, { cache: 'no-store' });
-          if (r.ok) {
-            const d = await r.json();
-            if (d?.ok) {
-              if (d.currentVersion) {
-                cur = String(d.currentVersion).trim();
-                setPluginVer(cur);
-              }
-              if (d.checked && d.hasUpdate && d.latestVersion) {
-                showVerToast(`发现新版本 v${d.latestVersion}（当前 v${cur}）`, d.releaseUrl || 'https://github.com/A16Nights/dsh-azure-glass/releases', 8000);
-                return;
-              }
-              if (d.checked) {
-                showVerToast(`当前 v${cur} 已是最新版本${d.prerelease ? '（测试版）' : ''}`, '', 3200);
-                return;
-              }
-            }
-          }
+          const ctrl = await updPopoverPromiseRef.current;
+          ctrl?.toggle?.(anchor);
         } catch {}
-        showVerToast(`当前版本 v${cur}（暂无法连接 GitHub 检查更新）`, '', 3600);
       };
 
       const resolvedUiTheme = resolveStudioUiTheme(cfg.studioUiTheme);
@@ -8948,30 +8955,17 @@ window.__ModuleLoader__.load({
                   }),
                   jsx('button', {
                     type: 'button',
-                    className: 'dsh-sg-ver-btn',
-                    title: `苍蓝琉璃 v${pluginVer}（点击检查版本）`,
+                    className: `dsh-sg-ver-btn${verHasUpdate ? ' has-update' : ''}`,
+                    title: verHasUpdate
+                      ? `苍蓝琉璃 发现新版本 v${verLatest}（点击查看并更新）`
+                      : `苍蓝琉璃 v${pluginVer}（点击查看版本与更新设置）`,
                     onClick: onClickVersionBtn,
-                    children: `v${pluginVer}`
+                    children: verHasUpdate ? `v${pluginVer} ↑` : `v${pluginVer}`
                   })
                 ]
               })
             ]
           }),
-
-          verToast ? jsxs('div', {
-            className: 'dsh-sg-ver-toast',
-            style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' },
-            children: [
-              jsx('span', { children: verToast }),
-              verReleaseUrl ? jsx('a', {
-                href: verReleaseUrl,
-                target: '_blank',
-                rel: 'noreferrer',
-                style: { color: 'inherit', textDecoration: 'underline', fontWeight: 600, flexShrink: 0 },
-                children: '前往更新 ↗'
-              }) : null
-            ]
-          }) : null,
 
           themeOpen ? jsxs('div', {
             className: 'dsh-sg-theme-center',

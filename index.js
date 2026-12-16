@@ -29,6 +29,11 @@ import { createAddonsManager, serveAddonClientBundle } from './addons-service.js
 import { registerObserver } from './observer.js';
 import { registerModelManager } from './model-manager.js';
 import {
+  checkSelfUpdate,
+  applySelfUpdate,
+  detectInstallMethod
+} from './self-updater.js';
+import {
   compareSemver,
   listInstalledPlugins,
   checkAllPluginUpdates,
@@ -48,7 +53,7 @@ function readPluginVersion() {
     const parsed = JSON.parse(raw);
     if (typeof parsed?.version === 'string' && parsed.version.trim()) return parsed.version.trim();
   } catch {}
-  return '0.2.13';
+  return '0.2.14';
 }
 const GITHUB_REPO = 'A16Nights/dsh-azure-glass';
 const GITHUB_RELEASES_URL = `https://github.com/${GITHUB_REPO}/releases`;
@@ -1343,86 +1348,18 @@ async function handleVersion(req, res) {
     name: PLUGIN_ID,
     currentVersion,
     repo: GITHUB_REPO,
-    releaseUrl: GITHUB_RELEASES_URL
+    releaseUrl: GITHUB_RELEASES_URL,
+    installMethod: detectInstallMethod(PLUGIN_DIR),
+    canSelfUpdate: true
   };
   if (!wantCheck) {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
     res.end(JSON.stringify(basePayload));
     return;
   }
-  const now = Date.now();
-  if (!forceCheck && versionCheckCache.data && (now - versionCheckCache.at) < 180000) {
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify({ ...basePayload, ...versionCheckCache.data, currentVersion }));
-    return;
-  }
-  try {
-    let latestVersion = '';
-    let prerelease = true;
-    let releaseUrl = GITHUB_RELEASES_URL;
-
-    // 1. 优先读取 raw.githubusercontent.com 的 package.json（无 60次/小时 匿名 API 限流）
-    try {
-      const rawRes = await fetch(`https://raw.githubusercontent.com/${GITHUB_REPO}/main/package.json`, {
-        headers: { 'User-Agent': `${PLUGIN_ID}/${currentVersion}` },
-        signal: AbortSignal.timeout(6000)
-      });
-      if (rawRes.ok) {
-        const rawPkg = await rawRes.json();
-        if (rawPkg && typeof rawPkg.version === 'string' && rawPkg.version.trim()) {
-          latestVersion = rawPkg.version.replace(/^v/i, '').trim();
-          releaseUrl = `https://github.com/${GITHUB_REPO}/tree/main`;
-        }
-      }
-    } catch {}
-
-    // 2. 兜底查询 GitHub Releases API
-    if (!latestVersion) {
-      const ghRes = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=1`, {
-        headers: {
-          'Accept': 'application/vnd.github+json',
-          'User-Agent': `${PLUGIN_ID}/${currentVersion}`
-        },
-        signal: AbortSignal.timeout(6000)
-      });
-      if (!ghRes.ok) throw new Error(`HTTP ${ghRes.status}`);
-      const list = await ghRes.json();
-      const latest = Array.isArray(list) && list.length > 0 ? list[0] : null;
-      if (latest && latest.tag_name) {
-        latestVersion = String(latest.tag_name).replace(/^v/i, '').trim();
-        prerelease = latest.prerelease === true;
-        if (typeof latest.html_url === 'string' && latest.html_url) releaseUrl = latest.html_url;
-      }
-    }
-
-    if (!latestVersion) {
-      const result = { checked: true, hasUpdate: false, latestVersion: currentVersion, prerelease: true, releaseUrl: GITHUB_RELEASES_URL };
-      versionCheckCache = { at: now, data: result };
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify({ ...basePayload, ...result }));
-      return;
-    }
-
-    const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
-    const result = {
-      checked: true,
-      hasUpdate,
-      latestVersion,
-      prerelease,
-      releaseUrl
-    };
-    versionCheckCache = { at: now, data: result };
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify({ ...basePayload, ...result }));
-  } catch (err) {
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify({
-      ...basePayload,
-      checked: false,
-      hasUpdate: false,
-      error: err?.message || 'network_error'
-    }));
-  }
+  const result = await checkSelfUpdate({ pluginRoot: PLUGIN_DIR, repo: GITHUB_REPO, force: forceCheck });
+  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify({ ...basePayload, ...result }));
 }
 
 // ---------------------------------------------------------------------------
@@ -1614,6 +1551,44 @@ export function apply(ctx) {
 
   // 注册苍蓝智能模型与 API 管理器（覆盖官方「设置 → 模型」，自动探测与锁定识别信息）
   registerModelManager(ctx, { registerRoute, withRequestGuard, setCors, readJsonBody, sendJson });
+
+  // 苍蓝琉璃统一更新弹出卡片（同步 Antigravity 苍蓝套件样式与安全自更新能力）
+  registerRoute({
+    kind: 'exact',
+    path: '/api/azure-glass/update-popover-ui.js',
+    handler: withRequestGuard(ctx, async (req, res) => {
+      if (setCors(req, res, 'application/javascript; charset=utf-8')) return;
+      if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
+      try {
+        const code = fs.readFileSync(path.join(PLUGIN_DIR, 'update-popover-ui.js'), 'utf-8');
+        res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-cache' });
+        res.end(code);
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'application/javascript; charset=utf-8' });
+        res.end(`/* failed to load update-popover-ui.js: ${err?.message || err} */`);
+      }
+    })
+  });
+  registerRoute({
+    kind: 'exact',
+    path: '/api/azure-glass/self-update',
+    handler: withRequestGuard(ctx, async (req, res) => {
+      if (setCors(req, res)) return;
+      if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
+      try {
+        const body = await readJsonBody(req, 64 * 1024).catch(() => ({}));
+        const result = await applySelfUpdate({
+          pluginRoot: PLUGIN_DIR,
+          repo: GITHUB_REPO,
+          storeDir: STORE_DIR,
+          force: Boolean(body?.force)
+        });
+        sendJson(res, result?.ok ? 200 : 400, result);
+      } catch (err) {
+        sendJson(res, 500, { ok: false, error: err?.message || String(err) });
+      }
+    })
+  });
 
   // 注册工具懒加载后端（Lazy Tools：瘦身上下文、保护前缀缓存；失败不影响主插件）
   try {
