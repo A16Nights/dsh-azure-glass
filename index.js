@@ -25,6 +25,7 @@ import {
   serveSkinAsset
 } from './skins-service.js';
 import { registerLazyTools } from './modules/lazy-tools/index.js';
+import { registerMessageRewind } from './modules/message-rewind/index.js';
 import { createAddonsManager, serveAddonClientBundle } from './addons-service.js';
 import { registerObserver } from './observer.js';
 import { registerModelManager } from './model-manager.js';
@@ -53,7 +54,7 @@ function readPluginVersion() {
     const parsed = JSON.parse(raw);
     if (typeof parsed?.version === 'string' && parsed.version.trim()) return parsed.version.trim();
   } catch {}
-  return '0.2.14';
+  return '0.2.15';
 }
 const GITHUB_REPO = 'A16Nights/dsh-azure-glass';
 const GITHUB_RELEASES_URL = `https://github.com/${GITHUB_REPO}/releases`;
@@ -232,7 +233,11 @@ const DEFAULT_CONFIG = Object.freeze({
   biliCompatBridgeEnabled: true,
 
   // 14. 智能模型与 API 管理覆盖（覆盖官方「设置 → 模型」，自动识别图片支持与各模型思考档位并默认锁定）
-  modelManagerOverrideEnabled: true
+  modelManagerOverrideEnabled: true,
+
+  // 15. Antigravity 风格原地消息撤回与编辑（零分支、真清除、自动备份可撤销）
+  messageRewindEnabled: true,
+  messageRewindConfirm: true
 });
 
 function resolveStoreDir() {
@@ -432,7 +437,9 @@ function normalizeConfig(raw) {
     observerModalBlurPx: Math.round(clamp(src.observerModalBlurPx, 0, 40, DEFAULT_CONFIG.observerModalBlurPx)),
     observerModalBgColor: cleanColor(src.observerModalBgColor) || DEFAULT_CONFIG.observerModalBgColor,
     biliCompatBridgeEnabled: src.biliCompatBridgeEnabled !== undefined ? Boolean(src.biliCompatBridgeEnabled) : DEFAULT_CONFIG.biliCompatBridgeEnabled,
-    modelManagerOverrideEnabled: src.modelManagerOverrideEnabled !== undefined ? Boolean(src.modelManagerOverrideEnabled) : DEFAULT_CONFIG.modelManagerOverrideEnabled
+    modelManagerOverrideEnabled: src.modelManagerOverrideEnabled !== undefined ? Boolean(src.modelManagerOverrideEnabled) : DEFAULT_CONFIG.modelManagerOverrideEnabled,
+    messageRewindEnabled: src.messageRewindEnabled !== undefined ? Boolean(src.messageRewindEnabled) : DEFAULT_CONFIG.messageRewindEnabled,
+    messageRewindConfirm: src.messageRewindConfirm !== undefined ? Boolean(src.messageRewindConfirm) : DEFAULT_CONFIG.messageRewindConfirm
   };
 }
 
@@ -1551,6 +1558,20 @@ export function apply(ctx) {
 
   // 注册苍蓝智能模型与 API 管理器（覆盖官方「设置 → 模型」，自动探测与锁定识别信息）
   registerModelManager(ctx, { registerRoute, withRequestGuard, setCors, readJsonBody, sendJson });
+
+  // 注册 Antigravity 风格原地消息撤回与编辑服务（零分支、真清除、自动备份可撤销）
+  try {
+    registerMessageRewind(ctx, {
+      storeDir: STORE_DIR,
+      registerRoute,
+      withRequestGuard,
+      setCors,
+      readJsonBody,
+      sendJson
+    });
+  } catch (err) {
+    ctx.logger?.warn?.(`[dsh-azure-glass] message-rewind registration skipped: ${err?.message || err}`);
+  }
 
   // 苍蓝琉璃统一更新弹出卡片（同步 Antigravity 苍蓝套件样式与安全自更新能力）
   registerRoute({

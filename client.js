@@ -21,7 +21,7 @@ window.__ModuleLoader__.load({
     const jsxs = jsxRuntime.jsxs;
 
     const NS = 'dsh-azure-glass';
-    const PLUGIN_VERSION = '0.2.14';
+    const PLUGIN_VERSION = '0.2.15';
     const SECTION_SLOT = 'settings.section';
     const STYLE_ID = 'dsh-azure-glass-style';
     const CACHE_KEY = 'dsh_azure_glass_config_v3';
@@ -214,7 +214,9 @@ window.__ModuleLoader__.load({
       observerModalOpacity: 0.86,
       observerModalBlurPx: 22,
       observerModalBgColor: '#1a1d29',
-      modelManagerOverrideEnabled: true
+      modelManagerOverrideEnabled: true,
+      messageRewindEnabled: true,
+      messageRewindConfirm: true
     };
 
     const STUDIO_UI_OFFICIAL_THEMES = [
@@ -9857,7 +9859,9 @@ window.__ModuleLoader__.load({
                   rangeRow('代码块折叠阈值', 'compactMaxHeightPx', 180, 720, 20, 'px'),
                   toggleRow('显示顶部目录 / 琉璃 / 刷新快捷胶囊', '在顶部显示目录、苍蓝琉璃与刷新快捷入口', 'chapterOutlineEnabled'),
                   toggleRow('流式输出丝滑滚底跟随', '靠近底部时柔和跟随新内容，往上翻阅时自动松手', 'smoothScrollFollow'),
-                  toggleRow('输入框失焦自动折叠高度', '未输入时自动压低输入框高度', 'composerAutoFold')
+                  toggleRow('输入框失焦自动折叠高度', '未输入时自动压低输入框高度', 'composerAutoFold'),
+                  toggleRow('启用 Antigravity 风格原地撤回与编辑', '在每条用户消息操作栏添加「编辑」与「撤回」按钮，原地截断不新建分支，撤回后彻底从聊天框消失并自动备份', 'messageRewindEnabled'),
+                  toggleRow('撤回消息前弹出二次确认', '开启后点击撤回可选择「回填输入框」或「彻底删除」；关闭则点击即刻撤回并回填输入框', 'messageRewindConfirm')
                 ]
               }),
               (() => {
@@ -10958,7 +10962,11 @@ window.__ModuleLoader__.load({
           const d = await r.json();
           if (!d?.ok) throw new Error(d?.error || '更新失败');
           await loadList();
-          setStatusMsg(`✅ ${p.name} 已更新完成，重启 DSH 后生效~`);
+          const verHint = d.fromVersion && d.toVersion && d.fromVersion !== d.toVersion
+            ? `（v${d.fromVersion} → v${d.toVersion}）`
+            : '';
+          const effHint = d.needsRestart === false ? '已热生效~' : '重启 DSH 后生效~';
+          setStatusMsg(`✅ ${p.name} 已更新${verHint}，${effHint}`);
         } catch (err) {
           setStatusMsg(`更新 ${p.name} 失败：${err?.message || err}`);
         } finally {
@@ -10986,8 +10994,10 @@ window.__ModuleLoader__.load({
         if (updatableList.length === 0) return;
         setUpdatingAll(true);
         let okCount = 0;
-        for (const p of updatableList) {
-          setStatusMsg(`批量更新中（${okCount + 1}/${updatableList.length}）：${p.name}...`);
+        const failed = [];
+        for (let i = 0; i < updatableList.length; i++) {
+          const p = updatableList[i];
+          setStatusMsg(`批量更新中（${i + 1}/${updatableList.length}）：${p.name}...`);
           try {
             const r = await fetch(`${API_BASE}/plugins/update`, {
               method: 'POST',
@@ -10996,11 +11006,18 @@ window.__ModuleLoader__.load({
             });
             const d = await r.json();
             if (d?.ok) okCount++;
-          } catch {}
+            else failed.push(`${p.name}: ${d?.error || '更新失败'}`);
+          } catch (err) {
+            failed.push(`${p.name}: ${err?.message || err}`);
+          }
         }
         await loadList();
         setUpdatingAll(false);
-        setStatusMsg(`批量更新结束：成功 ${okCount}/${updatableList.length} 个，重启 DSH 后全部生效~`);
+        if (failed.length > 0) {
+          setStatusMsg(`批量更新完成：成功 ${okCount}/${updatableList.length} 个；失败：${failed.slice(0, 3).join('；')}${failed.length > 3 ? ` 等 ${failed.length} 项` : ''}`);
+        } else {
+          setStatusMsg(`✅ 批量更新完成：全部 ${okCount}/${updatableList.length} 个已更新，重启 DSH 后生效~`);
+        }
       };
 
       const filtered = plugins.filter((p) => {
@@ -11341,7 +11358,10 @@ window.__ModuleLoader__.load({
           });
           const d = await r.json();
           if (!d?.ok) throw new Error(d?.error || '更新失败');
-          setMsg('✅ 已更新完成，重启 DSH 后生效');
+          const verHint = d.fromVersion && d.toVersion && d.fromVersion !== d.toVersion
+            ? `（v${d.fromVersion} → v${d.toVersion}）`
+            : '';
+          setMsg(`✅ 已更新${verHint}，${d.needsRestart === false ? '已热生效' : '重启 DSH 后生效'}`);
         } catch (err) {
           setMsg(`更新失败：${err?.message || err}`);
         } finally {
@@ -13245,6 +13265,76 @@ window.__ModuleLoader__.load({
         );
       } catch (err) {
         console.warn('[dsh-azure-glass] model manager slot registration failed:', err);
+      }
+
+      // 注册 Antigravity 风格原地消息撤回与编辑（conversation.chat.user-actions）
+      try {
+        let cachedRewindKit = null;
+        let rewindKitPromise = null;
+        const loadRewindKit = () => {
+          if (cachedRewindKit) return Promise.resolve(cachedRewindKit);
+          if (!rewindKitPromise) {
+            rewindKitPromise = fetch(`${API_BASE}/message-rewind-ui.js?v=${encodeURIComponent(PLUGIN_VERSION)}`, { cache: 'no-store' })
+              .then(async (res) => {
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const code = await res.text();
+                const blobUrl = URL.createObjectURL(new Blob([code], { type: 'text/javascript; charset=utf-8' }));
+                try {
+                  return await import(blobUrl);
+                } finally {
+                  URL.revokeObjectURL(blobUrl);
+                }
+              })
+              .then((mod) => {
+                if (mod && typeof mod.createMessageRewindKit === 'function') {
+                  cachedRewindKit = mod.createMessageRewindKit(React, API_BASE, () => config);
+                  if (typeof cachedRewindKit.installRewindPostReloadHandler === 'function') {
+                    cachedRewindKit.installRewindPostReloadHandler(API_BASE);
+                  }
+                }
+                return cachedRewindKit;
+              })
+              .catch((err) => {
+                rewindKitPromise = null;
+                throw err;
+              });
+          }
+          return rewindKitPromise;
+        };
+
+        // Trigger post-reload draft fill / undo toast immediately on boot
+        void loadRewindKit().catch(() => {});
+
+        function AzureMessageRewindSlot(slotProps) {
+          const [cfgSnap, setCfgSnap] = React.useState(() => config);
+          const [kit, setKit] = React.useState(() => cachedRewindKit);
+
+          React.useEffect(() => {
+            const onCfg = () => setCfgSnap({ ...config });
+            listeners.add(onCfg);
+            return () => listeners.delete(onCfg);
+          }, []);
+
+          React.useEffect(() => {
+            if (cfgSnap?.messageRewindEnabled === false || kit) return;
+            let alive = true;
+            loadRewindKit().then((k) => { if (alive && k) setKit(k); }).catch(() => {});
+            return () => { alive = false; };
+          }, [cfgSnap?.messageRewindEnabled, kit]);
+
+          if (cfgSnap?.messageRewindEnabled === false || !kit?.UserMessageRewindActions) return null;
+          return jsx(kit.UserMessageRewindActions, { messageId: slotProps?.messageId });
+        }
+
+        ctx.slots.inject('conversation.chat.user-actions', () =>
+          ctx.slots.register({
+            name: 'conversation.chat.user-actions',
+            id: 'dsh-azure-glass-message-rewind',
+            order: 10
+          }, AzureMessageRewindSlot)
+        );
+      } catch (err) {
+        console.warn('[dsh-azure-glass] message rewind slot registration failed:', err);
       }
 
       startDomObserver();

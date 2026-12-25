@@ -4,6 +4,14 @@
  * pill switches, and hover glow feedback.
  */
 
+const CANDIDATE_SORT_OPTIONS = [
+  { value: 'az', label: '首字母 A → Z' },
+  { value: 'za', label: '首字母 Z → A' },
+  { value: 'ctx_desc', label: '上下文从大到小' },
+  { value: 'selected_first', label: '已勾选优先' },
+  { value: 'upstream', label: '上游原始顺序' }
+];
+
 const PROTOCOLS = [
   { value: 'openai-completions', label: 'OpenAI Completions (/chat/completions)' },
   { value: 'openai-responses', label: 'OpenAI Responses (/responses)' },
@@ -109,11 +117,11 @@ function summarizeEfforts(efforts) {
 
 function ensureManagerStyles() {
   const prev = document.getElementById('dsh-ag-mm-style');
-  if (prev && prev.getAttribute('data-ver') === '4') return;
+  if (prev && prev.getAttribute('data-ver') === '6') return;
   if (prev) prev.remove();
   const st = document.createElement('style');
   st.id = 'dsh-ag-mm-style';
-  st.setAttribute('data-ver', '4');
+  st.setAttribute('data-ver', '6');
   st.textContent = `
     .dsh-ag-mm-wrap {
       --dsh-ag-mm-text: var(--dsw-alias-label-primary, #0f172a);
@@ -227,6 +235,15 @@ function ensureManagerStyles() {
       border-color: var(--dsh-ag-mm-unlock-border);
       color: var(--dsh-ag-mm-unlock-text);
     }
+    .dsh-ag-mm-badge.err {
+      background: var(--dsh-ag-mm-err-bg);
+      border-color: var(--dsh-ag-mm-err-border);
+      color: var(--dsh-ag-mm-err-text);
+    }
+    .dsh-ag-mm-model-card.is-stale {
+      border-color: var(--dsh-ag-mm-err-border) !important;
+      box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.22);
+    }
     .dsh-ag-mm-row {
       display: flex;
       align-items: center;
@@ -290,6 +307,43 @@ function ensureManagerStyles() {
       margin-top: 10px;
       position: relative;
       color: var(--dsh-ag-mm-text);
+      transition: border-color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease;
+    }
+    .dsh-ag-mm-model-card.is-collapsed {
+      padding: 9px 13px;
+      margin-top: 7px;
+    }
+    .dsh-ag-mm-model-card.is-collapsed:hover {
+      border-color: rgba(96, 165, 250, 0.5);
+    }
+    .dsh-ag-mm-model-head {
+      cursor: pointer;
+      user-select: none;
+    }
+    .dsh-ag-mm-caret {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 18px;
+      height: 18px;
+      border-radius: 5px;
+      font-size: 11px;
+      color: var(--dsh-ag-mm-muted);
+      transition: transform 0.16s ease, color 0.16s ease, background 0.16s ease;
+      flex-shrink: 0;
+    }
+    .dsh-ag-mm-model-head:hover .dsh-ag-mm-caret {
+      color: var(--dsh-ag-mm-accent-text);
+      background: rgba(59, 130, 246, 0.12);
+    }
+    .dsh-ag-mm-caret[data-open="1"] {
+      transform: rotate(90deg);
+    }
+    .dsh-ag-mm-summary-chips {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
     }
     .dsh-ag-mm-model-card.is-locked {
       border-color: var(--dsh-ag-mm-lock-border);
@@ -457,6 +511,84 @@ function ensureManagerStyles() {
       border: 1px solid var(--dsh-ag-mm-ok-border);
       color: var(--dsh-ag-mm-ok-text);
     }
+    .dsh-ag-mm-inline-notice {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 11px;
+      border-radius: 9px;
+      font-size: 12px;
+      line-height: 1.45;
+    }
+    .dsh-ag-mm-inline-notice.err {
+      background: var(--dsh-ag-mm-err-bg);
+      border: 1px solid var(--dsh-ag-mm-err-border);
+      color: var(--dsh-ag-mm-err-text);
+    }
+    .dsh-ag-mm-inline-notice.ok {
+      background: var(--dsh-ag-mm-ok-bg);
+      border: 1px solid var(--dsh-ag-mm-ok-border);
+      color: var(--dsh-ag-mm-ok-text);
+    }
+    .dsh-ag-mm-inline-close {
+      background: transparent;
+      border: none;
+      color: inherit;
+      opacity: 0.72;
+      cursor: pointer;
+      padding: 0 4px;
+      font-size: 13px;
+      line-height: 1;
+      flex-shrink: 0;
+    }
+    .dsh-ag-mm-inline-close:hover { opacity: 1; }
+    .dsh-ag-mm-float-toast {
+      position: fixed;
+      left: 50%;
+      bottom: 24px;
+      transform: translateX(-50%);
+      z-index: 2147483002;
+      max-width: min(620px, calc(100vw - 32px));
+      padding: 10px 14px;
+      border-radius: 12px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 12.5px;
+      line-height: 1.45;
+      backdrop-filter: blur(18px) saturate(145%);
+      box-shadow: 0 14px 36px rgba(15, 23, 42, 0.24);
+      animation: dshAgMmToastIn 0.16s ease;
+    }
+    @keyframes dshAgMmToastIn {
+      from { opacity: 0; transform: translate(-50%, 8px); }
+      to { opacity: 1; transform: translate(-50%, 0); }
+    }
+    .dsh-ag-mm-float-toast.err {
+      background: rgba(254, 242, 242, 0.96);
+      border: 1px solid rgba(239, 68, 68, 0.48);
+      color: #b91c1c;
+    }
+    .dsh-ag-mm-float-toast.ok {
+      background: rgba(236, 253, 245, 0.96);
+      border: 1px solid rgba(16, 185, 129, 0.46);
+      color: #047857;
+    }
+    body[data-ds-dark-theme] .dsh-ag-mm-float-toast.err,
+    html[data-ds-dark-theme] .dsh-ag-mm-float-toast.err {
+      background: rgba(69, 10, 10, 0.94);
+      border-color: rgba(248, 113, 113, 0.56);
+      color: #fecaca;
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.52);
+    }
+    body[data-ds-dark-theme] .dsh-ag-mm-float-toast.ok,
+    html[data-ds-dark-theme] .dsh-ag-mm-float-toast.ok {
+      background: rgba(6, 78, 59, 0.94);
+      border-color: rgba(52, 211, 153, 0.52);
+      color: #a7f3d0;
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.52);
+    }
     .dsh-ag-mm-wrap .dsh-sg-btn {
       white-space: nowrap;
       flex-shrink: 0;
@@ -586,10 +718,30 @@ export function createModelManagerComponent(React, API_BASE) {
     const [saving, setSaving] = React.useState(false);
     const [candidates, setCandidates] = React.useState(null);
     const [candidateQuery, setCandidateQuery] = React.useState('');
+    const [candidateSort, setCandidateSort] = React.useState('az');
     const [selectedIds, setSelectedIds] = React.useState(new Set());
     const [manualModelId, setManualModelId] = React.useState('');
     const [confirmDeleteId, setConfirmDeleteId] = React.useState('');
     const [batchIdentifying, setBatchIdentifying] = React.useState(false);
+    const [expandedModelIds, setExpandedModelIds] = React.useState(() => new Set());
+
+    const toggleModelExpanded = (id) => {
+      setExpandedModelIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return next;
+      });
+    };
+
+    const setModelExpanded = (id, open) => {
+      setExpandedModelIds((prev) => {
+        const next = new Set(prev);
+        if (open) next.add(id);
+        else next.delete(id);
+        return next;
+      });
+    };
 
     React.useEffect(() => {
       ensureManagerStyles();
@@ -614,14 +766,55 @@ export function createModelManagerComponent(React, API_BASE) {
       loadProviders();
     }, [loadProviders]);
 
+    const showFloatingNotice = (kind, msg) => {
+      if (!msg || typeof document === 'undefined' || !document.body) return;
+      ensureManagerStyles();
+      const prev = document.getElementById('dsh-ag-mm-float-toast');
+      if (prev) prev.remove();
+      const box = document.createElement('div');
+      box.id = 'dsh-ag-mm-float-toast';
+      box.className = `dsh-ag-mm-float-toast ${kind === 'err' ? 'err' : 'ok'}`;
+      const icon = document.createElement('span');
+      icon.textContent = kind === 'err' ? '⚠️' : '✨';
+      const textEl = document.createElement('span');
+      textEl.textContent = msg;
+      textEl.style.wordBreak = 'break-word';
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'dsh-ag-mm-inline-close';
+      closeBtn.textContent = '✕';
+      let timer = null;
+      const dismiss = () => {
+        if (timer) clearTimeout(timer);
+        box.remove();
+      };
+      closeBtn.onclick = dismiss;
+      box.appendChild(icon);
+      box.appendChild(textEl);
+      box.appendChild(closeBtn);
+      const duration = kind === 'err' ? 7500 : 4200;
+      box.onmouseenter = () => { if (timer) clearTimeout(timer); };
+      box.onmouseleave = () => { timer = setTimeout(dismiss, 3500); };
+      document.body.appendChild(box);
+      timer = setTimeout(dismiss, duration);
+    };
+
+    const reportError = (msg) => {
+      const text = String(msg || '').trim();
+      setError(text);
+      if (text) showFloatingNotice('err', text);
+    };
+
     const flashToast = (msg) => {
       setToast(msg);
+      showFloatingNotice('ok', msg);
       setTimeout(() => setToast((cur) => (cur === msg ? '' : cur)), 3500);
     };
 
     const startCreate = () => {
       setError('');
       setCandidates(null);
+      setExpandedModelIds(new Set());
       setEditing({
         isNew: true,
         id: '',
@@ -640,6 +833,7 @@ export function createModelManagerComponent(React, API_BASE) {
     const startEdit = (p) => {
       setError('');
       setCandidates(null);
+      setExpandedModelIds(new Set());
       const initReasoning = NON_OFF_EFFORT_LEVELS.includes(String(p.reasoning || '').toLowerCase())
         ? String(p.reasoning).toLowerCase()
         : '';
@@ -768,6 +962,69 @@ export function createModelManagerComponent(React, API_BASE) {
       }
     };
 
+    const handleCheckStaleModels = async () => {
+      if (!editing || !Array.isArray(editing.models) || editing.models.length === 0) return;
+      if (!editing.baseURL.trim()) {
+        reportError('请先填写有效的 API 地址 (Base URL) 再检测失效模型');
+        return;
+      }
+      setReInferBusyKey('all:stale');
+      setError('');
+      try {
+        const res = await fetch(`${API_BASE}/models/discover`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            baseURL: editing.baseURL,
+            api: editing.api,
+            apiKey: editing.apiKey,
+            apiKeyEnv: editing.apiKeyEnv
+          })
+        });
+        const json = await res.json();
+        if (!res.ok || !json?.ok) throw new Error(json?.error || `读取上游模型失败 (${res.status})`);
+        const upstreamIds = new Set((json.models || []).map((x) => String(x?.id || '').trim()).filter(Boolean));
+        const ep = json.endpoint || editing.baseURL;
+        let staleCount = 0;
+        const nextModels = editing.models.map((m) => {
+          const exists = upstreamIds.has(String(m.id || '').trim());
+          if (!exists) {
+            staleCount += 1;
+            return {
+              ...m,
+              staleStatus: 'missing',
+              inlineNotice: { kind: 'err', text: `上游模型列表 (${ep}) 中已找不到该模型` }
+            };
+          }
+          return {
+            ...m,
+            staleStatus: 'ok',
+            inlineNotice: m.staleStatus === 'missing' ? null : m.inlineNotice
+          };
+        });
+        setEditing({ ...editing, models: nextModels });
+        if (staleCount > 0) {
+          reportError(`检测完成：发现 ${staleCount} 个上游失效模型（已在对应卡片标红，可点击「一键清理失效」移除）`);
+        } else {
+          flashToast(`检测完成：全部 ${nextModels.length} 个模型均在上游列表中有效 ✨`);
+        }
+      } catch (err) {
+        reportError(err?.message || String(err));
+      } finally {
+        setReInferBusyKey('');
+      }
+    };
+
+    const handleRemoveStaleModels = () => {
+      if (!editing) return;
+      const staleCount = editing.models.filter((m) => m.staleStatus === 'missing').length;
+      if (staleCount === 0) return;
+      const kept = editing.models.filter((m) => m.staleStatus !== 'missing');
+      setEditing({ ...editing, models: kept });
+      setError('');
+      flashToast(`已从列表移除 ${staleCount} 个失效模型（点击「保存并热生效」后落盘）`);
+    };
+
     const handleReInferAllEditing = async () => {
       if (!editing || !Array.isArray(editing.models) || editing.models.length === 0) return;
       setReInferBusyKey('all:catalog');
@@ -878,6 +1135,7 @@ export function createModelManagerComponent(React, API_BASE) {
           const nextRow = source === 'upstream'
             ? applyUpstreamOnlyToRow(target, inf)
             : applyInferredToRow(inf);
+          nextRow.inlineNotice = null;
           const nextModels = editing.models.map((m, i) => (i === idx ? nextRow : m));
           setEditing({ ...editing, models: nextModels });
           if (source === 'upstream') {
@@ -891,7 +1149,9 @@ export function createModelManagerComponent(React, API_BASE) {
           }
         }
       } catch (err) {
-        setError(err?.message || String(err));
+        const errText = err?.message || String(err);
+        reportError(errText);
+        updateModelAt(idx, { inlineNotice: { kind: 'err', text: errText } });
       } finally {
         setReInferBusyKey('');
       }
@@ -988,11 +1248,31 @@ export function createModelManagerComponent(React, API_BASE) {
 
     // --- Render Editor View ---
     if (editing) {
-      const filteredCandidates = (candidates || []).filter((c) => {
-        if (!candidateQuery.trim()) return true;
-        const q = candidateQuery.trim().toLowerCase();
-        return c.id.toLowerCase().includes(q) || (c.name || '').toLowerCase().includes(q);
-      });
+      const filteredCandidates = (candidates || [])
+        .filter((c) => {
+          if (!candidateQuery.trim()) return true;
+          const q = candidateQuery.trim().toLowerCase();
+          return c.id.toLowerCase().includes(q) || (c.name || '').toLowerCase().includes(q);
+        })
+        .slice()
+        .sort((a, b) => {
+          if (candidateSort === 'upstream') return 0;
+          const keyA = String(a.name || a.id || '');
+          const keyB = String(b.name || b.id || '');
+          const cmpAz = keyA.localeCompare(keyB, undefined, { sensitivity: 'base', numeric: true });
+          if (candidateSort === 'za') return -cmpAz;
+          if (candidateSort === 'ctx_desc') {
+            const diff = (Number(b.contextWindow) || 0) - (Number(a.contextWindow) || 0);
+            return diff !== 0 ? diff : cmpAz;
+          }
+          if (candidateSort === 'selected_first') {
+            const selA = selectedIds.has(a.id) ? 1 : 0;
+            const selB = selectedIds.has(b.id) ? 1 : 0;
+            if (selA !== selB) return selB - selA;
+            return cmpAz;
+          }
+          return cmpAz;
+        });
 
       return h('div', { className: 'dsh-ag-mm-wrap' },
         h('div', { className: 'dsh-ag-mm-header' },
@@ -1123,13 +1403,23 @@ export function createModelManagerComponent(React, API_BASE) {
                 h('button', { type: 'button', className: 'dsh-sg-btn', onClick: () => setCandidates(null) }, '收起')
               )
             ),
-            h('input', {
-              className: 'dsh-ag-mm-input',
-              style: { marginTop: '8px' },
-              placeholder: '搜索模型名 / ID...',
-              value: candidateQuery,
-              onChange: (e) => setCandidateQuery(e.target.value)
-            }),
+            h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', marginTop: '8px', flexWrap: 'wrap' } },
+              h('input', {
+                className: 'dsh-ag-mm-input',
+                style: { flex: '1', minWidth: '180px' },
+                placeholder: '搜索模型名 / ID...',
+                value: candidateQuery,
+                onChange: (e) => setCandidateQuery(e.target.value)
+              }),
+              h('div', { style: { width: '168px', flexShrink: 0 } },
+                h(GlassSelect, {
+                  value: candidateSort,
+                  options: CANDIDATE_SORT_OPTIONS,
+                  disabled: false,
+                  onChange: (val) => setCandidateSort(val)
+                })
+              )
+            ),
             h('div', { className: 'dsh-ag-mm-picker-list' },
               filteredCandidates.map((c) => {
                 const checked = selectedIds.has(c.id);
@@ -1183,13 +1473,44 @@ export function createModelManagerComponent(React, API_BASE) {
             `已配置模型（${editing.models.length}）`
           ),
           editing.models.length > 0
-            ? h('button', {
-                type: 'button',
-                className: 'dsh-sg-btn dsh-sg-btn-primary',
-                disabled: Boolean(reInferBusyKey),
-                title: '一次性用苍蓝琉璃最新模型库重新识别当前供应商下全部模型，并自动校准非 off 默认推理档位',
-                onClick: handleReInferAllEditing
-              }, reInferBusyKey === 'all:catalog' ? '⏳ 正在批量识别全部模型...' : '✨ 一键苍蓝识别全部模型')
+            ? (() => {
+                const staleCount = editing.models.filter((m) => m.staleStatus === 'missing').length;
+                const allExpanded = editing.models.every((m) => expandedModelIds.has(m.id));
+                return h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' } },
+                  h('button', {
+                    type: 'button',
+                    className: 'dsh-sg-btn',
+                    title: allExpanded ? '将全部模型卡片合上为紧凑视图' : '将全部模型卡片展开查看详细参数',
+                    onClick: () => {
+                      if (allExpanded) setExpandedModelIds(new Set());
+                      else setExpandedModelIds(new Set(editing.models.map((m) => m.id)));
+                    }
+                  }, allExpanded ? '📁 合上全部卡片' : '📂 展开全部卡片'),
+                  h('button', {
+                    type: 'button',
+                    className: 'dsh-sg-btn',
+                    disabled: Boolean(reInferBusyKey) || !editing.baseURL.trim(),
+                    title: '请求当前供应商上游 /models 接口，逐一核对已配置模型是否仍在列表中',
+                    onClick: handleCheckStaleModels
+                  }, reInferBusyKey === 'all:stale' ? '⏳ 正在检测失效模型...' : '🩺 检测失效模型'),
+                  staleCount > 0
+                    ? h('button', {
+                        type: 'button',
+                        className: 'dsh-sg-btn dsh-sg-btn-danger',
+                        disabled: Boolean(reInferBusyKey),
+                        title: '将已标红的上游失效模型一次性从当前列表移除',
+                        onClick: handleRemoveStaleModels
+                      }, `🗑️ 一键清理失效 (${staleCount})`)
+                    : null,
+                  h('button', {
+                    type: 'button',
+                    className: 'dsh-sg-btn dsh-sg-btn-primary',
+                    disabled: Boolean(reInferBusyKey),
+                    title: '一次性用苍蓝琉璃最新模型库重新识别当前供应商下全部模型，并自动校准非 off 默认推理档位',
+                    onClick: handleReInferAllEditing
+                  }, reInferBusyKey === 'all:catalog' ? '⏳ 正在批量识别全部模型...' : '✨ 一键苍蓝识别全部模型')
+                );
+              })()
             : null
         ),
         editing.models.length === 0
@@ -1198,22 +1519,58 @@ export function createModelManagerComponent(React, API_BASE) {
             )
           : editing.models.map((m, idx) => {
               const isLocked = Boolean(m.locked);
-              return h('div', { key: m.id, className: `dsh-ag-mm-model-card dsh-sg-subcard${isLocked ? ' is-locked' : ''}` },
-                h('div', { className: 'dsh-ag-mm-row', style: { marginBottom: '10px' } },
-                  h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+              const isStale = m.staleStatus === 'missing';
+              const isExpanded = expandedModelIds.has(m.id);
+              const effortSummary = m.reasoningEnabled && Array.isArray(m.effortRows) && m.effortRows.length > 0
+                ? `🧠 ${m.effortRows.map((r) => r.level).join('/')}`
+                : '无思考';
+              return h('div', {
+                key: m.id,
+                className: `dsh-ag-mm-model-card dsh-sg-subcard${isLocked ? ' is-locked' : ''}${isStale ? ' is-stale' : ''}${isExpanded ? '' : ' is-collapsed'}`
+              },
+                h('div', {
+                  className: 'dsh-ag-mm-row dsh-ag-mm-model-head',
+                  style: { marginBottom: isExpanded || (m.inlineNotice && m.inlineNotice.text) ? '10px' : '0' },
+                  onClick: () => toggleModelExpanded(m.id),
+                  title: isExpanded ? '点击合上此模型卡片' : '点击展开查看与编辑详细参数'
+                },
+                  h('div', { style: { display: 'flex', alignItems: 'center', gap: '7px', flexWrap: 'wrap', minWidth: 0, flex: '1' } },
+                    h('span', { className: 'dsh-ag-mm-caret', 'data-open': isExpanded ? '1' : '0' }, '▸'),
                     h('strong', { style: { fontSize: '13.5px' } }, m.id),
-                    isLocked
-                      ? h('span', { className: 'dsh-ag-mm-badge lock' }, `🔒 自动识别已锁定 · ${m.detectedReason || ''}`)
-                      : h('span', { className: 'dsh-ag-mm-badge unlock' }, '🔓 手动编辑模式'),
+                    !isExpanded && m.name && m.name !== m.id
+                      ? h('span', { style: { fontSize: '12px', color: 'var(--dsh-ag-mm-muted)' } }, `(${m.name})`)
+                      : null,
+                    isStale
+                      ? h('span', { className: 'dsh-ag-mm-badge err' }, '⚠️ 上游已失效')
+                      : null,
+                    !isExpanded
+                      ? h('span', { className: 'dsh-ag-mm-summary-chips' },
+                          h('span', { className: 'dsh-ag-mm-badge' }, fmtK(m.contextWindow)),
+                          h('span', { className: 'dsh-ag-mm-badge' }, m.supportsImage ? '🖼️ 图文' : '📝 纯文'),
+                          h('span', { className: 'dsh-ag-mm-badge' }, effortSummary),
+                          isLocked
+                            ? h('span', { className: 'dsh-ag-mm-badge lock' }, '🔒 已锁定')
+                            : h('span', { className: 'dsh-ag-mm-badge unlock' }, '🔓 编辑中')
+                        )
+                      : (isLocked
+                          ? h('span', { className: 'dsh-ag-mm-badge lock' }, `🔒 自动识别已锁定 · ${m.detectedReason || ''}`)
+                          : h('span', { className: 'dsh-ag-mm-badge unlock' }, '🔓 手动编辑模式')),
                     m.metaWarning
                       ? h('span', { className: 'dsh-ag-mm-badge unlock', title: '上游未返回该部分字段，当前值为内置规则兜底，如需调整可点「手动更改信息」解锁' }, `⚠️ ${m.metaWarning}`)
                       : null
                   ),
-                  h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+                  h('div', {
+                    style: { display: 'flex', gap: '6px', flexWrap: 'wrap' },
+                    onClick: (e) => e.stopPropagation()
+                  },
                     h('button', {
                       type: 'button',
                       className: 'dsh-sg-btn',
-                      onClick: () => updateModelAt(idx, { locked: !isLocked })
+                      onClick: () => {
+                        const nextLocked = !isLocked;
+                        updateModelAt(idx, { locked: nextLocked });
+                        if (!nextLocked && !isExpanded) setModelExpanded(m.id, true);
+                      }
                     }, isLocked ? '🔓 手动更改信息' : '🔒 锁定信息'),
                     h('button', {
                       type: 'button',
@@ -1237,6 +1594,22 @@ export function createModelManagerComponent(React, API_BASE) {
                   )
                 ),
 
+                m.inlineNotice && m.inlineNotice.text
+                  ? h('div', {
+                      className: `dsh-ag-mm-inline-notice ${m.inlineNotice.kind === 'ok' ? 'ok' : 'err'}`,
+                      style: { marginBottom: isExpanded ? '10px' : '0' }
+                    },
+                      h('span', null, `${m.inlineNotice.kind === 'ok' ? '✨ ' : '⚠️ '}${m.inlineNotice.text}`),
+                      h('button', {
+                        type: 'button',
+                        className: 'dsh-ag-mm-inline-close',
+                        title: '关闭提示',
+                        onClick: () => updateModelAt(idx, { inlineNotice: null })
+                      }, '✕')
+                    )
+                  : null,
+
+                isExpanded ? h('div', null,
                 h('div', { className: 'dsh-ag-mm-grid' },
                   h('div', { className: 'dsh-ag-mm-field' },
                     h('label', null, '显示名称'),
@@ -1371,6 +1744,7 @@ export function createModelManagerComponent(React, API_BASE) {
                     }, '+ 添加档位') : null
                   ) : null
                 )
+                ) : null
               );
             })
       );

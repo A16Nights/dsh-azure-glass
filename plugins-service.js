@@ -415,6 +415,27 @@ function resolveBundledPnpmScript() {
   return '';
 }
 
+function readInstalledPackageVersion(nodeModulesDir, pkgName) {
+  try {
+    const pkgDir = path.join(nodeModulesDir, ...pkgName.split('/'));
+    const p = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf-8'));
+    return typeof p?.version === 'string' ? p.version.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+function formatManagerError(errObj, fallback) {
+  if (!errObj) return fallback;
+  if (typeof errObj === 'string') return errObj;
+  const diag = typeof errObj.diagnostic === 'string' ? errObj.diagnostic.trim() : '';
+  const msg = typeof errObj.message === 'string' ? errObj.message.trim() : '';
+  const code = typeof errObj.code === 'string' ? errObj.code.trim() : '';
+  if (diag) return code ? `[${code}] ${diag}` : diag;
+  if (msg) return code ? `[${code}] ${msg}` : msg;
+  return code || fallback;
+}
+
 export async function updateInstalledPlugin(ctx, pluginDir, pkgName) {
   if (!SAFE_PKG_NAME_RE.test(String(pkgName || ''))) {
     return { ok: false, error: 'invalid package name' };
@@ -430,22 +451,79 @@ export async function updateInstalledPlugin(ctx, pluginDir, pkgName) {
     return { ok: false, error: '本地链接/离线包不支持自动在线更新' };
   }
 
-  const targetSpec = item.sourceKind === 'npm'
-    ? `${item.name}@latest`
-    : `github:${item.githubRepo}${item.githubRef ? '#' + item.githubRef : ''}`;
-
-  // 1. Try host pluginManager if available
-  try {
-    const pm = typeof ctx?.get === 'function' ? ctx.get('pluginManager') : null;
-    if (pm && typeof pm.install === 'function') {
-      await pm.install(targetSpec);
-      updateCheckCache.results.delete(pkgName);
-      return { ok: true, pkgName, spec: targetSpec, via: 'pluginManager', needsRestart: true };
-    }
-  } catch {}
-
   const prof = resolveProfileContext(pluginDir);
   if (!prof) return { ok: false, error: 'profile not found' };
+
+  const beforeVersion = readInstalledPackageVersion(prof.nodeModulesDir, pkgName) || item.installedVersion;
+  let targetVersion = item.updateInfo?.hasUpdate && item.updateInfo?.latestVersion
+    ? String(item.updateInfo.latestVersion).trim()
+    : '';
+  if (!targetVersion) {
+    const fresh = await fetchLatestForPlugin(item);
+    if (fresh?.checked && fresh.latestVersion) {
+      targetVersion = String(fresh.latestVersion).trim();
+    }
+  }
+
+  const targetSpec = item.sourceKind === 'npm'
+    ? (targetVersion ? `${item.name}@${targetVersion}` : `${item.name}@latest`)
+    : `github:${item.githubRepo}${item.githubRef ? '#' + item.githubRef : ''}`;
+
+  const verifyInstalledChange = (via, extra = {}) => {
+    const afterVersion = readInstalledPackageVersion(prof.nodeModulesDir, pkgName);
+    updateCheckCache.results.delete(pkgName);
+    if (item.sourceKind === 'npm' && beforeVersion && afterVersion) {
+      if (compareSemver(afterVersion, beforeVersion) <= 0) {
+        if (targetVersion && compareSemver(targetVersion, beforeVersion) > 0) {
+          return {
+            ok: false,
+            error: `更新命令已结束，但本地版本仍停留在 v${afterVersion}（目标 v${targetVersion}，可能受 pnpm 冷却期或依赖约束影响）`,
+            fromVersion: beforeVersion,
+            toVersion: afterVersion,
+            via
+          };
+        }
+      }
+    }
+    return {
+      ok: true,
+      pkgName,
+      spec: targetSpec,
+      fromVersion: beforeVersion,
+      toVersion: afterVersion || targetVersion || beforeVersion,
+      via,
+      needsRestart: true,
+      ...extra
+    };
+  };
+
+  // 1. Prefer official DSH host pluginManager.updateBundle (handles file locks, exact save, HMR & rollback)
+  try {
+    const pm = typeof ctx?.get === 'function' ? ctx.get('pluginManager') : null;
+    if (pm && typeof pm.updateBundle === 'function' && targetVersion && compareSemver(targetVersion, beforeVersion) > 0) {
+      const outcome = await pm.updateBundle(pkgName, targetVersion);
+      const res = outcome?.result || outcome;
+      const appState = res?.application;
+      if (appState && appState !== 'failed' && appState !== 'cancelled') {
+        const needsRestart = appState !== 'applied';
+        return verifyInstalledChange('pluginManager.updateBundle', { needsRestart, application: appState });
+      }
+      if (res?.pendingBuilds?.length) {
+        return {
+          ok: false,
+          error: `需要先在 DSH 官方插件管理中批准安装脚本：${res.pendingBuilds.join(', ')}`
+        };
+      }
+      const errMsg = formatManagerError(res?.error, '');
+      // If official pluginManager explicitly rejected due to engine incompatibility or invalid spec, surface it directly
+      if (res?.error?.code && ['incompatible-engine', 'invalid-spec', 'protected-bundle'].includes(res.error.code)) {
+        return { ok: false, error: errMsg || `官方插件管理器拒绝更新 (${res.error.code})` };
+      }
+    } else if (pm && typeof pm.install === 'function') {
+      await pm.install(targetSpec);
+      return verifyInstalledChange('pluginManager.install');
+    }
+  } catch {}
 
   const execDir = path.dirname(process.execPath || '');
   const childEnv = {
@@ -453,25 +531,22 @@ export async function updateInstalledPlugin(ctx, pluginDir, pkgName) {
     PATH: execDir ? `${execDir}${path.delimiter}${process.env.PATH || ''}` : (process.env.PATH || '')
   };
 
-  // 2. Prefer DSH bundled pnpm.cjs via process.execPath (cross-platform, avoids Windows .cmd EINVAL & PATH issues)
+  // 2. Prefer DSH bundled pnpm.cjs via process.execPath (cross-platform, bypasses minimum-release-age cooldown for explicit user update)
   const pnpmScript = resolveBundledPnpmScript();
   if (pnpmScript) {
+    const pnpmArgs = item.sourceKind === 'npm'
+      ? [pnpmScript, 'add', targetSpec, '--save-exact', '--config.minimum-release-age=0']
+      : [pnpmScript, 'add', targetSpec];
     try {
-      const { stdout, stderr } = await execFileAsync(process.execPath, [pnpmScript, 'add', targetSpec], {
+      const { stdout, stderr } = await execFileAsync(process.execPath, pnpmArgs, {
         cwd: prof.profileDir,
         env: childEnv,
         timeout: 120000,
         windowsHide: true
       });
-      updateCheckCache.results.delete(pkgName);
-      return {
-        ok: true,
-        pkgName,
-        spec: targetSpec,
-        via: 'bundled-pnpm',
-        needsRestart: true,
+      return verifyInstalledChange('bundled-pnpm', {
         output: String(stdout || stderr || '').slice(-400)
-      };
+      });
     } catch (err) {
       return {
         ok: false,
@@ -491,7 +566,9 @@ export async function updateInstalledPlugin(ctx, pluginDir, pkgName) {
     {
       via: 'system-pnpm',
       bin: process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm',
-      args: ['add', targetSpec],
+      args: item.sourceKind === 'npm'
+        ? ['add', targetSpec, '--save-exact', '--config.minimum-release-age=0']
+        : ['add', targetSpec],
       cwd: prof.profileDir
     }
   ];
@@ -506,15 +583,9 @@ export async function updateInstalledPlugin(ctx, pluginDir, pkgName) {
         windowsHide: true,
         shell: process.platform === 'win32'
       });
-      updateCheckCache.results.delete(pkgName);
-      return {
-        ok: true,
-        pkgName,
-        spec: targetSpec,
-        via: fb.via,
-        needsRestart: true,
+      return verifyInstalledChange(fb.via, {
         output: String(stdout || stderr || '').slice(-400)
-      };
+      });
     } catch (err) {
       lastErr = err?.stderr ? String(err.stderr).slice(-320) : (err?.message || lastErr);
     }
