@@ -57,15 +57,35 @@ const DEFAULT_EFFORT_PRIORITY = ['medium', 'high', 'low', 'xhigh', 'max', 'minim
 const OFFICIAL_DEFAULT_TIEBREAK = ['high', 'medium', 'low', 'xhigh', 'max', 'minimal'];
 const GEMINI_NATIVE_LEVELS = ['minimal', 'low', 'medium', 'high'];
 
-export function pickRecommendedDefaultReasoning(models, protocol = 'openai-completions') {
+export function isReasoningSupportedByAllModels(level, models, protocol = 'openai-completions') {
+  const lv = String(level || '').trim().toLowerCase();
   const allowed = protocol === 'google-generative-ai' ? GEMINI_NATIVE_LEVELS : NON_OFF_EFFORT_LEVELS;
-  const officialVotes = new Map();
-  const freq = new Map();
+  if (!lv || lv === 'off' || !allowed.includes(lv)) return false;
+  let reasoningModelCount = 0;
   for (const m of Array.isArray(models) ? models : []) {
     const re = m?.reasoningEfforts;
     if (!re || re === false || typeof re !== 'object') continue;
     const keys = Object.keys(re).filter((k) => k !== 'off' && allowed.includes(k));
     if (keys.length === 0) continue;
+    reasoningModelCount += 1;
+    if (!keys.includes(lv)) return false;
+  }
+  return reasoningModelCount > 0;
+}
+
+export function pickRecommendedDefaultReasoning(models, protocol = 'openai-completions') {
+  const allowed = protocol === 'google-generative-ai' ? GEMINI_NATIVE_LEVELS : NON_OFF_EFFORT_LEVELS;
+  const officialVotes = new Map();
+  const freq = new Map();
+  let commonSet = null;
+  for (const m of Array.isArray(models) ? models : []) {
+    const re = m?.reasoningEfforts;
+    if (!re || re === false || typeof re !== 'object') continue;
+    const keys = Object.keys(re).filter((k) => k !== 'off' && allowed.includes(k));
+    if (keys.length === 0) continue;
+    commonSet = commonSet === null
+      ? new Set(keys)
+      : new Set([...commonSet].filter((k) => keys.includes(k)));
     for (const k of keys) {
       freq.set(k, (freq.get(k) || 0) + 1);
     }
@@ -74,6 +94,21 @@ export function pickRecommendedDefaultReasoning(models, protocol = 'openai-compl
       officialVotes.set(defLv, (officialVotes.get(defLv) || 0) + 1);
     }
   }
+  // 1. 优先从「所有思考模型共同支持的档位交集」里按模型官方默认票选挑出最稳妥的档位
+  if (commonSet && commonSet.size > 0) {
+    let bestCommon = '';
+    let bestVotes = -1;
+    for (const cand of OFFICIAL_DEFAULT_TIEBREAK) {
+      if (!commonSet.has(cand)) continue;
+      const v = officialVotes.get(cand) || 0;
+      if (v > bestVotes) {
+        bestVotes = v;
+        bestCommon = cand;
+      }
+    }
+    if (bestCommon) return bestCommon;
+  }
+  // 2. 若各模型无共同交集，则按模型官方默认票选
   if (officialVotes.size > 0) {
     let best = '';
     let bestCount = -1;
@@ -733,28 +768,44 @@ export function inferModelCapabilities(modelId, rawMeta = null, protocol = 'open
     }
   }
 
-  // Merge upstream authoritative metadata when explicitly provided
+  // 非思考参数（图片支持、上下文窗口、最大输出）优先参考上游元数据；
+  // 思考档位与默认档位严格优先按模型本身已知规格识别和使用，仅在未知模型时回退上游元数据。
+  const hasKnownModelSpec =
+    matchedFamily !== '通用模型默认推断' && matchedFamily !== '通用思考模型特征匹配';
   if (typeof up.supportsImage === 'boolean') supportsImage = up.supportsImage;
   if (up.contextWindow && up.contextWindow >= 1024) contextWindow = up.contextWindow;
   if (up.maxTokens && up.maxTokens >= 256) maxTokens = up.maxTokens;
-  if (up.upstreamEfforts) {
-    reasoningEfforts = up.upstreamEfforts;
-  } else if (up.upstreamReasoning === true && !reasoningEfforts) {
-    // 上游未明确提供 off 时绝不自动添加 off
-    reasoningEfforts = { low: 'low', medium: 'medium', high: 'high' };
-  } else if (up.upstreamReasoning === false) {
-    reasoningEfforts = false;
+  if (!hasKnownModelSpec) {
+    if (up.upstreamEfforts) {
+      reasoningEfforts = up.upstreamEfforts;
+    } else if (up.upstreamReasoning === true && !reasoningEfforts) {
+      // 上游未明确提供 off 时绝不自动添加 off
+      reasoningEfforts = { low: 'low', medium: 'medium', high: 'high' };
+    } else if (up.upstreamReasoning === false) {
+      reasoningEfforts = false;
+    }
   }
 
   const finalEfforts = adaptEffortsForProtocol(reasoningEfforts, protocol);
   const allowedDef = protocol === 'google-generative-ai' ? GEMINI_NATIVE_LEVELS : NON_OFF_EFFORT_LEVELS;
   const effortKeys = finalEfforts && typeof finalEfforts === 'object' ? Object.keys(finalEfforts) : [];
   let finalDefaultReasoning = '';
-  for (const cand of [up.defaultReasoning, defaultReasoning]) {
+  const defaultCandidates = hasKnownModelSpec
+    ? [defaultReasoning, up.defaultReasoning]
+    : [up.defaultReasoning, defaultReasoning];
+  for (const cand of defaultCandidates) {
     const lv = String(cand || '').trim().toLowerCase();
     if (lv && lv !== 'off' && allowedDef.includes(lv) && effortKeys.includes(lv)) {
       finalDefaultReasoning = lv;
       break;
+    }
+  }
+  if (!finalDefaultReasoning && effortKeys.length > 0) {
+    for (const cand of OFFICIAL_DEFAULT_TIEBREAK) {
+      if (allowedDef.includes(cand) && effortKeys.includes(cand)) {
+        finalDefaultReasoning = cand;
+        break;
+      }
     }
   }
   const input = supportsImage ? ['text', 'image'] : ['text'];
@@ -1122,8 +1173,17 @@ function sanitizeProviderForSave(input) {
 
   const allowedDefaultLevels = api === 'google-generative-ai' ? GEMINI_NATIVE_LEVELS : NON_OFF_EFFORT_LEVELS;
   const rawReasoning = typeof input?.reasoning === 'string' ? input.reasoning.trim().toLowerCase() : '';
-  // 默认推理档位绝不给 off（仅允许有效的非 off 思考档位）
-  const defaultReasoning = allowedDefaultLevels.includes(rawReasoning) ? rawReasoning : '';
+  // 默认推理档位绝不给 off，且必须被当前供应商下全部思考模型支持；不兼容时自动按模型本身规格纠正
+  let defaultReasoning = '';
+  if (allowedDefaultLevels.includes(rawReasoning) && isReasoningSupportedByAllModels(rawReasoning, models, api)) {
+    defaultReasoning = rawReasoning;
+  } else if (models.some((m) => m.reasoningEfforts && m.reasoningEfforts !== false)) {
+    const inferredForDefault = models.map((m) => ({
+      reasoningEfforts: m.reasoningEfforts,
+      defaultReasoning: inferModelCapabilities(m.id, null, api).defaultReasoning || ''
+    }));
+    defaultReasoning = pickRecommendedDefaultReasoning(inferredForDefault, api);
+  }
 
   const providerConfig = {
     displayName,
@@ -1478,9 +1538,8 @@ async function resolveSameOriginProviderApiKey(ctx, apiKeyEnv, baseURL) {
           }
 
           const mergedProvider = { ...cfg, models: nextModels };
-          const allowedDefaultLevels = protocol === 'google-generative-ai' ? GEMINI_NATIVE_LEVELS : NON_OFF_EFFORT_LEVELS;
           const curReasoning = String(cfg.reasoning || '').trim().toLowerCase();
-          if (allowedDefaultLevels.includes(curReasoning)) {
+          if (isReasoningSupportedByAllModels(curReasoning, nextModels, protocol)) {
             mergedProvider.reasoning = curReasoning;
           } else {
             const rec = pickRecommendedDefaultReasoning(inferredForDefault, protocol);

@@ -26,10 +26,30 @@ const DEFAULT_REASONING_PRIORITY = ['medium', 'high', 'low', 'xhigh', 'max', 'mi
 const OFFICIAL_DEFAULT_TIEBREAK = ['high', 'medium', 'low', 'xhigh', 'max', 'minimal'];
 const GEMINI_EFFORT_LEVELS = ['minimal', 'low', 'medium', 'high'];
 
+function isReasoningSupportedByAllRows(level, models, protocol) {
+  const lv = String(level || '').trim().toLowerCase();
+  const allowed = protocol === 'google-generative-ai' ? GEMINI_EFFORT_LEVELS : NON_OFF_EFFORT_LEVELS;
+  if (!lv || lv === 'off' || !allowed.includes(lv)) return false;
+  let reasoningCount = 0;
+  for (const m of Array.isArray(models) ? models : []) {
+    if (!m?.reasoningEnabled || !Array.isArray(m.effortRows)) continue;
+    const keys = [];
+    for (const row of m.effortRows) {
+      const k = String(row?.level || '').toLowerCase();
+      if (k && k !== 'off' && allowed.includes(k)) keys.push(k);
+    }
+    if (keys.length === 0) continue;
+    reasoningCount += 1;
+    if (!keys.includes(lv)) return false;
+  }
+  return reasoningCount > 0;
+}
+
 function pickDefaultReasoningFromRows(models, protocol) {
   const allowed = protocol === 'google-generative-ai' ? GEMINI_EFFORT_LEVELS : NON_OFF_EFFORT_LEVELS;
   const officialVotes = new Map();
   const freq = new Map();
+  let commonSet = null;
   for (const m of Array.isArray(models) ? models : []) {
     if (!m?.reasoningEnabled || !Array.isArray(m.effortRows)) continue;
     const keys = [];
@@ -39,10 +59,27 @@ function pickDefaultReasoningFromRows(models, protocol) {
       keys.push(lv);
       freq.set(lv, (freq.get(lv) || 0) + 1);
     }
+    if (keys.length === 0) continue;
+    commonSet = commonSet === null
+      ? new Set(keys)
+      : new Set([...commonSet].filter((k) => keys.includes(k)));
     const defLv = String(m?.defaultReasoning || '').trim().toLowerCase();
     if (defLv && defLv !== 'off' && allowed.includes(defLv) && keys.includes(defLv)) {
       officialVotes.set(defLv, (officialVotes.get(defLv) || 0) + 1);
     }
+  }
+  if (commonSet && commonSet.size > 0) {
+    let bestCommon = '';
+    let bestVotes = -1;
+    for (const cand of OFFICIAL_DEFAULT_TIEBREAK) {
+      if (!commonSet.has(cand)) continue;
+      const v = officialVotes.get(cand) || 0;
+      if (v > bestVotes) {
+        bestVotes = v;
+        bestCommon = cand;
+      }
+    }
+    if (bestCommon) return bestCommon;
   }
   if (officialVotes.size > 0) {
     let best = '';
@@ -927,7 +964,9 @@ export function createModelManagerComponent(React, API_BASE) {
           addedCount++;
         }
       }
-      const nextReasoning = editing.reasoning || pickDefaultReasoningFromRows(merged, editing.api);
+      const nextReasoning = isReasoningSupportedByAllRows(editing.reasoning, merged, editing.api)
+        ? editing.reasoning
+        : pickDefaultReasoningFromRows(merged, editing.api);
       setEditing({ ...editing, models: merged, reasoning: nextReasoning });
       setCandidates(null);
       flashToast(`已导入 ${addedCount} 个模型并自动锁定识别信息（可随时点击「手动更改信息」解锁）`);
@@ -952,7 +991,9 @@ export function createModelManagerComponent(React, API_BASE) {
         const inf = json?.models?.[0];
         if (inf) {
           const nextModels = [...editing.models, applyInferredToRow(inf)];
-          const nextReasoning = editing.reasoning || pickDefaultReasoningFromRows(nextModels, editing.api);
+          const nextReasoning = isReasoningSupportedByAllRows(editing.reasoning, nextModels, editing.api)
+            ? editing.reasoning
+            : pickDefaultReasoningFromRows(nextModels, editing.api);
           setEditing({ ...editing, models: nextModels, reasoning: nextReasoning });
           setManualModelId('');
           flashToast(`已自动识别并添加模型 ${id}`);
@@ -1043,8 +1084,7 @@ export function createModelManagerComponent(React, API_BASE) {
           const inf = infMap.get(m.id);
           return inf ? applyInferredToRow({ ...inf, name: m.name || inf.name }) : m;
         });
-        const allowedDef = editing.api === 'google-generative-ai' ? GEMINI_EFFORT_LEVELS : NON_OFF_EFFORT_LEVELS;
-        const nextReasoning = allowedDef.includes(editing.reasoning)
+        const nextReasoning = isReasoningSupportedByAllRows(editing.reasoning, nextModels, editing.api)
           ? editing.reasoning
           : pickDefaultReasoningFromRows(nextModels, editing.api);
         setEditing({ ...editing, models: nextModels, reasoning: nextReasoning });
